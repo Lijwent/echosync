@@ -9,6 +9,7 @@ pub mod drift;
 pub mod jitter;
 #[cfg(feature = "opus")]
 pub mod opus_codec;
+pub mod plc;
 pub mod source;
 
 pub use adapt::RateAdapter;

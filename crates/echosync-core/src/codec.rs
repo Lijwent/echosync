@@ -103,12 +103,12 @@ impl PcmFormat {
 
 /// Uncompressed little-endian PCM, for LANs with bandwidth to spare.
 ///
-/// Concealment repeats the last frame with a fade-out, which hides a
-/// single lost packet better than a hard drop to silence.
+/// Lost frames are concealed by pitch-based waveform extension
+/// ([`crate::plc::WaveformPlc`]).
 pub struct PcmCodec {
     format: PcmFormat,
     channels: usize,
-    last: Vec<Sample>,
+    plc: crate::plc::WaveformPlc,
 }
 
 impl PcmCodec {
@@ -116,7 +116,7 @@ impl PcmCodec {
         Self {
             format,
             channels: channels.max(1) as usize,
-            last: Vec::new(),
+            plc: crate::plc::WaveformPlc::new(channels),
         }
     }
 }
@@ -163,22 +163,12 @@ impl AudioCodec for PcmCodec {
                     .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             ),
         }
-        self.last.clear();
-        self.last.extend_from_slice(&out[start..]);
+        self.plc.on_decoded(&mut out[start..]);
         Ok(())
     }
 
     fn conceal(&mut self, samples: usize, out: &mut Vec<Sample>) -> Result<(), CodecError> {
-        if self.last.len() != samples {
-            out.extend(std::iter::repeat_n(0.0, samples));
-            self.last.clear();
-            return Ok(());
-        }
-        let n = samples as f32;
-        for (i, s) in self.last.iter_mut().enumerate() {
-            *s *= 1.0 - i as f32 / n; // linear fade; repeated losses decay to silence
-        }
-        out.extend_from_slice(&self.last);
+        self.plc.conceal(samples, out);
         Ok(())
     }
 
@@ -241,15 +231,24 @@ mod tests {
     }
 
     #[test]
-    fn conceal_fades_last_frame() {
-        let mut c = PcmCodec::new(PcmFormat::S16, 2);
+    fn conceal_continues_the_waveform() {
+        // Detailed PLC behavior is tested in plc.rs; here: the codec uses it.
+        let mut c = PcmCodec::new(PcmFormat::F32, 2);
         let mut wire = Vec::new();
-        c.encode(&[0.5; 4], &mut wire).unwrap();
-        c.decode(&wire, &mut Vec::new()).unwrap();
+        let tone: Vec<f32> = (0..2000)
+            .flat_map(|i| {
+                let v = (i as f32 * 0.0576).sin() * 0.5; // 440 Hz
+                [v, v]
+            })
+            .collect();
+        for chunk in tone.chunks(288) {
+            c.encode(chunk, &mut wire).unwrap();
+            c.decode(&wire, &mut Vec::new()).unwrap();
+        }
         let mut out = Vec::new();
-        c.conceal(4, &mut out).unwrap();
-        assert!((out[0] - 0.5).abs() < 1e-3);
-        assert!(out[3] < out[0]);
+        c.conceal(288, &mut out).unwrap();
+        assert_eq!(out.len(), 288);
+        assert!(out.iter().fold(0f32, |m, v| m.max(v.abs())) > 0.45);
     }
 
     #[test]

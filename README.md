@@ -15,7 +15,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 | Crate | Role |
 |---|---|
 | `echosync-proto` | Wire format: 16-byte audio header, stream config |
-| `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with concealment, jitter buffer |
+| `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with pitch-based concealment, jitter buffer, drift control, rate adaptation |
 | `echosync-audio` | Capture of the system output (**WASAPI loopback** / **PipeWire sink monitor**) and playback (**WASAPI** / **PipeWire**) |
 | `echosync-cli` | `echosync send` / `receive` / `capture` |
 

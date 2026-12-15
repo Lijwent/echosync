@@ -127,9 +127,25 @@ fragment loses the whole frame. So these modes default to **3 ms (raw,
 1168 B)** and **5 ms (PCM, 976 B)** frames, each fitting one datagram;
 `--frame-ms` overrides this, with a warning when a datagram would be fragmented.
 The receiver follows the sender's frame size, read from each payload, and
-keeps the jitter-buffer depth constant in milliseconds. Concealment in these
-modes is crude, a faded repeat of the previous frame, so they suit wired or
-clean networks. Opus PLC handles lossy Wi‑Fi much better.
+keeps the jitter-buffer depth constant in milliseconds.
+
+Lost frames in these modes are hidden by **pitch-based waveform extension**
+(`echosync-core/src/plc.rs`), in the style of ITU-T G.711 Appendix I:
+
+- On the first lost frame, find the signal's period: the lag (100–1200 Hz)
+  with the highest normalized autocorrelation over the last 5 ms.
+- Repeat that period, so the waveform continues without a step or a level change.
+- After 10 ms of continuous loss, fade to silence over 20 ms, because a
+  repeated period sounds buzzy.
+- When audio resumes, crossfade from the continued waveform into the real
+  frame over 1.5 ms.
+
+Measured on a 440 Hz tone with 5% random loss through PipeWire: raw mode
+improves from 11.2 dB SNR (313 of 1221 3 ms blocks with an error above 10%,
+when the previous frame was repeated with a fade) to **22.2 dB (35 blocks)**.
+16-bit PCM reaches 27.0 dB (3 blocks), because 5 ms frames mean fewer losses.
+Opus PLC still handles very lossy Wi‑Fi better: it models the spectrum, not
+just one period.
 
 ## 4. Wire protocol
 
@@ -174,7 +190,7 @@ Most of the quality comes from three receiver mechanisms.
 1. **Adaptive jitter buffer**
    - Orders packets by sequence number and drops duplicates and late packets.
    - Target depth = `max(min_latency, k × measured_jitter)`, between about 20 and 200 ms. It grows quickly when jitter rises and shrinks slowly when it falls.
-   - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or plays faded silence (PCM).
+   - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or extends the waveform by one pitch period (raw/PCM).
 2. **Clock drift compensation**
    - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
    - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
@@ -251,7 +267,7 @@ Rules:
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
 | **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
-| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, better PCM concealment | 1-hour Wi‑Fi session with no underruns and drift corrected |
+| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink) | Non-technical user can set it up in under a minute |
