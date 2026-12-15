@@ -10,7 +10,7 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M1 in progress
+## Status: M1 feature-complete (Windows side not yet run on real hardware)
 
 | Crate | Role |
 |---|---|
@@ -24,18 +24,24 @@ M1 checklist:
 - [x] PipeWire monitor capture (tested against a local PipeWire 1.6 daemon)
 - [x] Silence fill while nothing plays, latency cap on the capture buffer
 - [x] Playback on the receiver: WASAPI (compiles; not yet run on Windows) and PipeWire (tested), paced by the device clock
-- [ ] Opus codec
+- [x] Opus codec (libopus 1.6, 192 kbps default, ~50 dB SNR on a test tone; loss hidden by Opus concealment)
 
 ## Building
 
-**Linux** needs the PipeWire headers and libclang (for bindgen):
+All platforms need **cmake** and a C compiler: the bundled libopus is built from source.
+
+**Linux** also needs the PipeWire headers and libclang (for bindgen):
 
 ```sh
-sudo apt install pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev   # Debian/Ubuntu
-sudo dnf install pkgconf clang-devel pipewire-devel                                 # Fedora
+sudo apt install cmake pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev   # Debian/Ubuntu
+sudo dnf install cmake pkgconf clang-devel pipewire-devel                                 # Fedora
 ```
 
-**Windows** needs only the Rust toolchain (MSVC or GNU).
+**Windows**: the Rust toolchain (MSVC or GNU), plus CMake (`winget install Kitware.CMake`).
+
+**Cross-building `echosync.exe` from Linux**: install `mingw-w64`, `rustup target add x86_64-pc-windows-gnu`, then
+`cargo build --release --target x86_64-pc-windows-gnu -p echosync-cli`. The result is a single file,
+`target/x86_64-pc-windows-gnu/release/echosync.exe`, that depends only on DLLs shipped with Windows.
 
 ## Usage
 
@@ -51,8 +57,12 @@ cargo run -p echosync-cli -- send 192.168.1.20:47000
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
 
+# Codec: Opus by default (--bitrate in kbps); --codec pcm for lossless 1.5 Mbps
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --bitrate 256
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --codec pcm
+
 # Test tone instead of system audio, with 5% simulated loss
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --source tone --seconds 10 --loss 0.05
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --source tone --seconds 10 --loss 0.05 --expected-loss 5
 
 # Check capture locally: record 5 s of system output to a WAV file
 cargo run -p echosync-cli -- capture out.wav --seconds 5

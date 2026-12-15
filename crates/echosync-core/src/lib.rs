@@ -5,9 +5,11 @@
 
 pub mod codec;
 pub mod jitter;
+#[cfg(feature = "opus")]
+pub mod opus_codec;
 pub mod source;
 
-pub use codec::{AudioCodec, PcmS16Codec};
+pub use codec::{new_codec, AudioCodec, CodecError, EncoderSettings, PcmS16Codec};
 pub use jitter::{JitterBuffer, JitterStats, Playout};
 pub use source::{AudioSource, SineSource};
 

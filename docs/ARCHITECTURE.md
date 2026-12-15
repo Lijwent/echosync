@@ -109,6 +109,16 @@ to a lock-free `rtrb` ring buffer and never allocates in the real-time path.
 PipeWire uses `stream.capture.sink = true` and asks for a 10 ms quantum through
 `node.latency`.
 
+**Opus settings (M1):** `Application::Audio`, 48 kHz stereo, 10 ms frames,
+192 kbps VBR, built from the libopus 1.6 bundled with the `opus` crate (it
+needs cmake). At music bitrates Opus runs in CELT mode, where **in-band FEC
+does not apply**, so lost frames are hidden by Opus's own concealment (PLC).
+`--expected-loss` makes CELT rely less on previous frames, which helps PLC
+at a small cost in quality. In M2, receiver reports will set this
+automatically; DRED/redundant frames can be evaluated there if PLC is not enough.
+The receiver picks its decoder from the codec id in each packet header, so
+senders can switch between Opus and PCM without any negotiation.
+
 ## 4. Wire protocol
 
 ### 4.1 Audio datagram (one per encoded frame)
@@ -207,7 +217,7 @@ Rules:
 | Milestone | Content | Done when |
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
-| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
+| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** | Adaptive jitter buffer, drift PI controller, PLC/FEC, receiver reports | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |

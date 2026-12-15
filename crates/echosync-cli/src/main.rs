@@ -7,6 +7,7 @@
 //!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40] [--queue-ms 20]
 //!                    [--output system|none] [--device NAME] [--seconds N]
 //!   echosync send <host:port> [--source system|tone] [--device NAME]
+//!                 [--codec opus|pcm] [--bitrate 192] [--expected-loss 0]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
@@ -17,9 +18,10 @@ use echosync_audio::{
     PlaybackConfig, PlaybackStream,
 };
 use echosync_core::{
-    AudioCodec, AudioSink, AudioSource, JitterBuffer, PcmS16Codec, Playout, SineSource,
+    new_codec, AudioCodec, AudioSink, AudioSource, EncoderSettings, JitterBuffer, Playout,
+    SineSource,
 };
-use echosync_proto::{AudioHeader, StreamConfig};
+use echosync_proto::{AudioHeader, Codec, StreamConfig};
 use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
                 "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N] [--queue-ms N] \
                  [--output system|none] [--device NAME] [--seconds N]\n  \
                  echosync send HOST:PORT [--source system|tone] [--device NAME] \
+                 [--codec opus|pcm] [--bitrate KBPS] [--expected-loss PCT] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]"
             );
@@ -109,6 +112,16 @@ fn send(args: &[String]) -> Result<()> {
     let freq: f32 = opt(args, "--freq", 440.0)?;
     // Simulated loss, to see the receiver's concealment at work.
     let loss: f32 = opt(args, "--loss", 0.0)?;
+    let codec_name: String = opt(args, "--codec", "opus".to_string())?;
+    let settings = EncoderSettings {
+        bitrate: opt::<u32>(args, "--bitrate", 192)? * 1000,
+        expected_loss_pct: opt(args, "--expected-loss", 0)?,
+    };
+    let codec_kind = match codec_name.as_str() {
+        "opus" => Codec::Opus,
+        "pcm" => Codec::PcmS16,
+        other => return Err(format!("unknown --codec {other:?} (opus|pcm)").into()),
+    };
 
     let cfg = StreamConfig::default();
     let socket = UdpSocket::bind("0.0.0.0:0")?;
@@ -126,15 +139,25 @@ fn send(args: &[String]) -> Result<()> {
         other => return Err(format!("unknown --source {other:?} (system|tone)").into()),
     }
 
-    let mut codec = PcmS16Codec::default();
+    let mut codec = new_codec(codec_kind, &cfg, settings)?;
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
     let mut pcm = vec![0.0f32; frame_len];
+    let mut sent_bytes = 0usize;
     let mut payload = Vec::new();
     let frames = (seconds * 1000.0 / cfg.frame_ms as f32) as u32;
     let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
     let mut dropped = 0u32;
 
-    println!("streaming to {target} in {} ms frames", cfg.frame_ms);
+    println!(
+        "streaming to {target}: {:?}, {} ms frames{}",
+        codec.kind(),
+        cfg.frame_ms,
+        if codec_kind == Codec::Opus {
+            format!(", {} kbps target", settings.bitrate / 1000)
+        } else {
+            String::new()
+        }
+    );
     let mut ticker = Ticker::new(Duration::from_millis(cfg.frame_ms as u64));
     let mut last_report = Instant::now();
     let mut seq: u32 = 0;
@@ -146,7 +169,7 @@ fn send(args: &[String]) -> Result<()> {
                 tone.read(&mut pcm)?;
             }
         }
-        codec.encode(&pcm, &mut payload);
+        codec.encode(&pcm, &mut payload)?;
         let ts = seq as u64 * cfg.samples_per_channel() as u64;
         let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
         if seq == 0 {
@@ -158,24 +181,30 @@ fn send(args: &[String]) -> Result<()> {
         if (rng % 10_000) as f32 / 10_000.0 < loss {
             dropped += 1;
         } else {
-            socket.send(&header.encode_packet(&payload))?;
+            sent_bytes += socket.send(&header.encode_packet(&payload))?;
         }
         seq = seq.wrapping_add(1);
 
-        if let Some(c) = &capture {
-            if last_report.elapsed() >= Duration::from_secs(1) {
-                let s = c.stats();
-                let total = (s.captured + s.silence_filled).max(1) as f32;
-                println!(
-                    "sent={seq} captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
-                    100.0 * s.captured as f32 / total,
-                    100.0 * s.silence_filled as f32 / total,
-                    c.buffered().as_millis(),
-                    s.dropped_for_latency,
-                    s.overrun
-                );
-                last_report = Instant::now();
-            }
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            let kbps = sent_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0;
+            sent_bytes = 0;
+            let capture_info = match &capture {
+                Some(c) => {
+                    let s = c.stats();
+                    let total = (s.captured + s.silence_filled).max(1) as f32;
+                    format!(
+                        " | capture: captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
+                        100.0 * s.captured as f32 / total,
+                        100.0 * s.silence_filled as f32 / total,
+                        c.buffered().as_millis(),
+                        s.dropped_for_latency,
+                        s.overrun
+                    )
+                }
+                None => String::new(),
+            };
+            println!("sent={seq} rate={kbps:.0}kbps{capture_info}");
+            last_report = Instant::now();
         }
     }
     println!("done: {seq} frames, {dropped} dropped on purpose");
@@ -238,7 +267,10 @@ fn receive(args: &[String]) -> Result<()> {
     let socket = UdpSocket::bind(&bind)?;
     socket.set_nonblocking(true)?;
     let mut jitter = JitterBuffer::new(buffer_ms / cfg.frame_ms as usize);
-    let mut codec = PcmS16Codec::default();
+    // Replaced by whatever codec the first packet header announces.
+    let mut codec: Box<dyn AudioCodec> = new_codec(Codec::PcmS16, &cfg, Default::default())?;
+    let mut decode_errors = 0u64;
+    let mut rx_bytes = 0usize;
     let mut pcm = Vec::with_capacity(frame_len);
     let silence = vec![0.0f32; frame_len];
     let mut buf = [0u8; 65_536];
@@ -256,6 +288,25 @@ fn receive(args: &[String]) -> Result<()> {
             match socket.recv(&mut buf) {
                 Ok(n) => match AudioHeader::decode_packet(&buf[..n]) {
                     Ok((h, payload)) => {
+                        rx_bytes += n;
+                        // decode_packet already validated the codec id.
+                        let kind = h.codec()?;
+                        if kind != codec.kind() {
+                            match new_codec(kind, &cfg, Default::default()) {
+                                Ok(c) => {
+                                    println!("stream codec: {kind:?}");
+                                    codec = c;
+                                    // Frames of the old codec cannot be decoded any more.
+                                    if jitter.stats().received > 0 {
+                                        jitter.reset();
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("dropping packet: {e}");
+                                    continue;
+                                }
+                            }
+                        }
                         if h.is_marker() && jitter.depth() > 0 {
                             jitter.reset();
                         }
@@ -274,8 +325,18 @@ fn receive(args: &[String]) -> Result<()> {
             pcm.clear();
             match jitter.pop() {
                 Playout::Buffering => pcm.extend_from_slice(&silence),
-                Playout::Frame { payload, .. } => codec.decode(&payload, &mut pcm),
-                Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm),
+                Playout::Frame { payload, .. } => {
+                    if let Err(e) = codec.decode(&payload, &mut pcm) {
+                        // A corrupt packet is treated like a lost one.
+                        decode_errors += 1;
+                        if decode_errors <= 5 {
+                            eprintln!("{e}");
+                        }
+                        pcm.clear();
+                        codec.conceal(frame_len, &mut pcm)?;
+                    }
+                }
+                Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm)?,
             }
             peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
             out.write(&pcm)?;
@@ -285,9 +346,10 @@ fn receive(args: &[String]) -> Result<()> {
             let s = jitter.stats();
             let o = out.stats();
             println!(
-                "rx={} played={} concealed={} late={} dup={} resets={} depth={} \
-                 | out: queued={}ms underrun={}ms peak={:.2}",
+                "rx={} ({:.0}kbps) played={} concealed={} late={} dup={} resets={} depth={} \
+                 bad={decode_errors} | out: queued={}ms underrun={}ms peak={:.2}",
                 s.received,
+                rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
                 s.played,
                 s.missing,
                 s.late,
@@ -299,6 +361,7 @@ fn receive(args: &[String]) -> Result<()> {
                 peak
             );
             peak = 0.0;
+            rx_bytes = 0;
             last_report = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
