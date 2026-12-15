@@ -9,7 +9,7 @@
 //!                    [--output system|none] [--device NAME] [--seconds N]
 //!   echosync send <host:port> [--source system|tone] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
-//!                 [--bitrate 192] [--expected-loss 0]
+//!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
@@ -21,9 +21,11 @@ use echosync_audio::{
 };
 use echosync_core::{
     new_codec, AudioCodec, AudioSink, AudioSource, DriftController, EncoderSettings, JitterBuffer,
-    JitterEstimator, Playout, Resampler, SineSource,
+    JitterEstimator, Playout, RateAdapter, Resampler, SineSource,
 };
-use echosync_proto::{AudioHeader, Codec, StreamConfig, AUDIO_HEADER_LEN};
+use echosync_proto::{
+    seq_diff, AudioHeader, Codec, ReceiverReport, StreamConfig, AUDIO_HEADER_LEN,
+};
 use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -43,7 +45,7 @@ fn main() -> ExitCode {
                  [--output system|none] [--device NAME] [--seconds N]\n  \
                  echosync send HOST:PORT [--source system|tone] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
-                 [--expected-loss PCT] \
+                 [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]"
             );
@@ -151,6 +153,12 @@ fn send(args: &[String]) -> Result<()> {
     }
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(target)?;
+    // Non-blocking so receiver reports can be polled between frames.
+    socket.set_nonblocking(true)?;
+    let adapt = codec_kind == Codec::Opus && !flag(args, "--no-adapt");
+    let mut adapter = RateAdapter::new(settings, opt::<u32>(args, "--min-bitrate", 64)? * 1000);
+    let mut report: Option<ReceiverReport> = None;
+    let mut rbuf = [0u8; 512];
 
     // A real capture is paced by the sound card; the test tone by a timer.
     let mut capture: Option<CapturedStream> = None;
@@ -220,7 +228,44 @@ fn send(args: &[String]) -> Result<()> {
         if (rng % 10_000) as f32 / 10_000.0 < loss {
             dropped += 1;
         } else {
-            sent_bytes += socket.send(&header.encode_packet(&payload))?;
+            match socket.send(&header.encode_packet(&payload)) {
+                Ok(n) => sent_bytes += n,
+                // Socket buffer full: the frame is lost, like on the network.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => dropped += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Receiver reports (about once a second).
+        loop {
+            match socket.recv(&mut rbuf) {
+                Ok(n) => {
+                    let Ok(Some(r)) = ReceiverReport::decode(&rbuf[..n]) else {
+                        continue;
+                    };
+                    report = Some(r);
+                    if !adapt {
+                        continue;
+                    }
+                    if let Some(new) = adapter.on_report(r) {
+                        codec.configure(new)?;
+                        println!(
+                            "adapt: loss {:.1}% -> bitrate {} kbps, expected loss {}%",
+                            adapter.loss_pct(),
+                            new.bitrate / 1000,
+                            new.expected_loss_pct
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // ICMP "port unreachable" (receiver not started yet) surfaces
+                // here on connected UDP sockets: ignore and keep sending.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         seq = seq.wrapping_add(1);
 
@@ -242,7 +287,23 @@ fn send(args: &[String]) -> Result<()> {
                 }
                 None => String::new(),
             };
-            println!("sent={seq} rate={kbps:.0}kbps{capture_info}");
+            let receiver_info = match &report {
+                Some(r) => format!(
+                    " | receiver: concealed={} jitter={:.1}ms buffer={}/{}ms drift={:+}ppm{}",
+                    r.concealed,
+                    r.jitter_us as f64 / 1000.0,
+                    r.buffer_level_ms,
+                    r.buffer_target_ms,
+                    r.drift_ppm,
+                    if adapt {
+                        format!(" loss={:.1}%", adapter.loss_pct())
+                    } else {
+                        String::new()
+                    }
+                ),
+                None => " | receiver: no report yet".to_string(),
+            };
+            println!("sent={seq} rate={kbps:.0}kbps{capture_info}{receiver_info}");
             last_report = Instant::now();
         }
     }
@@ -339,6 +400,9 @@ fn receive(args: &[String]) -> Result<()> {
     let mut codec: Box<dyn AudioCodec> = new_codec(Codec::PcmS16, &cfg, Default::default())?;
     let mut decode_errors = 0u64;
     let mut rx_bytes = 0usize;
+    // Where reports go: the address the audio comes from.
+    let mut peer: Option<std::net::SocketAddr> = None;
+    let mut highest_seq: Option<u32> = None;
     let mut pcm = Vec::with_capacity(frame_len);
     let mut silence = vec![0.0f32; frame_len];
     let mut buf = [0u8; 65_536];
@@ -355,8 +419,8 @@ fn receive(args: &[String]) -> Result<()> {
     while seconds <= 0.0 || started.elapsed().as_secs_f32() < seconds {
         // Drain everything that arrived.
         loop {
-            match socket.recv(&mut buf) {
-                Ok(n) => match AudioHeader::decode_packet(&buf[..n]) {
+            match socket.recv_from(&mut buf) {
+                Ok((n, from)) => match AudioHeader::decode_packet(&buf[..n]) {
                     Ok((h, payload)) => {
                         rx_bytes += n;
                         // decode_packet already validated the codec id.
@@ -395,6 +459,10 @@ fn receive(args: &[String]) -> Result<()> {
                         }
                         if h.is_marker() && jitter.depth() > 0 {
                             jitter.reset();
+                        }
+                        peer = Some(from);
+                        if highest_seq.is_none_or(|s| seq_diff(h.sequence, s) > 0) {
+                            highest_seq = Some(h.sequence);
                         }
                         jitter.push(h.sequence, payload.to_vec());
                     }
@@ -476,6 +544,24 @@ fn receive(args: &[String]) -> Result<()> {
                 estimator.jitter().as_secs_f64() * 1e3,
                 drift.ppm()
             );
+            if let Some(peer) = peer {
+                let r = ReceiverReport {
+                    highest_sequence: highest_seq.unwrap_or(0),
+                    received: s.received as u32,
+                    // Frames that failed to decode were concealed, not played.
+                    played: s.played.saturating_sub(decode_errors) as u32,
+                    concealed: (s.missing + decode_errors) as u32,
+                    jitter_us: (estimator.jitter().as_secs_f64() * 1e6) as u32,
+                    buffer_target_ms: buffer_target.as_millis().min(u16::MAX as u128) as u16,
+                    buffer_level_ms: level
+                        .saturating_sub(queue_target)
+                        .as_millis()
+                        .min(u16::MAX as u128) as u16,
+                    drift_ppm: drift.ppm().round() as i32,
+                };
+                // Best effort: a lost report is covered by the next one.
+                let _ = socket.send_to(&r.encode(), peer);
+            }
             peak = 0.0;
             rx_bytes = 0;
             last_report = Instant::now();

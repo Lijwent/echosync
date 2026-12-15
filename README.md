@@ -68,6 +68,10 @@ cargo run -p echosync-cli -- send 192.168.1.20:47000 --raw
 # 16-bit PCM: no encoding, ~1.5 Mbps
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --codec pcm
 
+# The receiver reports loss/jitter back each second; with Opus the sender adapts
+# bitrate (down to --min-bitrate) and expected loss. --no-adapt keeps them fixed.
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --min-bitrate 96
+
 # Test tone instead of system audio, with 5% simulated loss
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --source tone --seconds 10 --loss 0.05 --expected-loss 5
 

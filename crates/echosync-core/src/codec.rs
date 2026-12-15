@@ -33,6 +33,11 @@ pub trait AudioCodec: Send {
     /// Interleaved samples that `payload` decodes to, without decoding it.
     /// Receivers use it to follow the sender's frame size.
     fn packet_samples(&self, payload: &[u8]) -> Result<usize, CodecError>;
+    /// Applies new encoder settings mid-stream. Uncompressed codecs ignore them.
+    fn configure(&mut self, settings: EncoderSettings) -> Result<(), CodecError> {
+        let _ = settings;
+        Ok(())
+    }
 }
 
 /// Encoder settings that only matter for lossy codecs.

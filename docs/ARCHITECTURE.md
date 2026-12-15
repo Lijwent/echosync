@@ -188,6 +188,21 @@ Most of the quality comes from three receiver mechanisms.
 - `Resampler`: 6-point Lagrange interpolation, error < −70 dB up to 5 kHz, bit-exact at ratio 1.0. `--no-drift` bypasses it, keeping raw streams bit-exact at the cost of slow latency creep.
 - Measured, 2-minute runs with a skewed sender clock: +500 ppm was estimated at +509 ppm and −300 ppm at −302 ppm. The buffer stayed within ±5 ms of target, with no resets or underruns. Without correction, the +500 ppm stream's buffer grew by 50 ms.
 
+**Receiver reports (M2):** until the QUIC control stream exists (M3), the
+receiver sends a 28-byte `ReceiverReport` datagram back once a second, on the
+same UDP socket, to the address the audio comes from. It starts with
+`REPORT_MAGIC` 0xE5, while audio starts with the version byte. It carries
+cumulative counters (packets received, frames played and concealed), jitter,
+buffer target and level, and drift ppm, so a lost report loses nothing.
+`echosync-core::RateAdapter` turns the deltas into smoothed loss and:
+- sets Opus `expected_loss_pct` to 1.5× the smoothed loss, capped at 25 %
+- cuts the bitrate by 15 % per report while loss > 5 %, down to `--min-bitrate` (64 kbps)
+- raises the bitrate by 10 % after 5 clean reports, back to `--bitrate`
+
+`--no-adapt` turns this off. Measured on loopback with 10 % simulated loss:
+loss estimated at 7–9 %, expected loss set to 11–13 %, bitrate 192 → 64 kbps
+in 7 steps. On a clean link, no change.
+
 ### Latency budget (LAN, Opus, 10 ms frames)
 
 | Stage | Typical |
@@ -236,7 +251,7 @@ Rules:
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
 | **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
-| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, PLC/FEC, receiver reports | 1-hour Wi‑Fi session with no underruns and drift corrected |
+| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, better PCM concealment | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink) | Non-technical user can set it up in under a minute |

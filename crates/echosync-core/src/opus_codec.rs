@@ -93,6 +93,15 @@ impl AudioCodec for OpusCodec {
         Ok(())
     }
 
+    fn configure(&mut self, settings: EncoderSettings) -> Result<(), CodecError> {
+        self.encoder
+            .set_bitrate(Bitrate::Bits(settings.bitrate as i32))
+            .map_err(err("bitrate"))?;
+        self.encoder
+            .set_packet_loss_perc(settings.expected_loss_pct.min(100) as i32)
+            .map_err(err("packet loss"))
+    }
+
     fn packet_samples(&self, payload: &[u8]) -> Result<usize, CodecError> {
         Ok(self
             .decoder

@@ -3,6 +3,7 @@
 //! Platform backends (WASAPI, PipeWire, AAudio…) implement [`AudioSource`] and
 //! [`AudioSink`]; everything else in this crate is platform-independent.
 
+pub mod adapt;
 pub mod codec;
 pub mod drift;
 pub mod jitter;
@@ -10,6 +11,7 @@ pub mod jitter;
 pub mod opus_codec;
 pub mod source;
 
+pub use adapt::RateAdapter;
 pub use codec::{new_codec, AudioCodec, CodecError, EncoderSettings, PcmCodec, PcmFormat};
 pub use drift::{DriftController, JitterEstimator, Resampler};
 pub use jitter::{JitterBuffer, JitterStats, Playout};
