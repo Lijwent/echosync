@@ -30,6 +30,9 @@ pub trait AudioCodec: Send {
     /// Appends a replacement for a lost frame of `samples` interleaved samples
     /// (packet loss concealment).
     fn conceal(&mut self, samples: usize, out: &mut Vec<Sample>) -> Result<(), CodecError>;
+    /// Interleaved samples that `payload` decodes to, without decoding it.
+    /// Receivers use it to follow the sender's frame size.
+    fn packet_samples(&self, payload: &[u8]) -> Result<usize, CodecError>;
 }
 
 /// Encoder settings that only matter for lossy codecs.
@@ -59,51 +62,102 @@ pub fn new_codec(
     settings: EncoderSettings,
 ) -> Result<Box<dyn AudioCodec>, CodecError> {
     match kind {
-        Codec::PcmS16 => Ok(Box::new(PcmS16Codec::default())),
+        Codec::PcmS16 => Ok(Box::new(PcmCodec::new(PcmFormat::S16, stream.channels))),
+        Codec::PcmF32 => Ok(Box::new(PcmCodec::new(PcmFormat::F32, stream.channels))),
         #[cfg(feature = "opus")]
         Codec::Opus => Ok(Box::new(crate::opus_codec::OpusCodec::new(
             stream, settings,
         )?)),
-        other => {
-            let _ = (stream, settings);
-            Err(CodecError(format!(
-                "codec {other:?} is not available in this build"
-            )))
+        #[cfg(not(feature = "opus"))]
+        Codec::Opus => {
+            let _ = settings;
+            Err(CodecError(
+                "Opus is not available in this build (enable the `opus` feature)".into(),
+            ))
         }
     }
 }
 
-/// Uncompressed 16-bit little-endian PCM. Lossless LAN mode, ~1.5 Mbps stereo.
+/// Sample format of an uncompressed stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmFormat {
+    /// 16-bit integer: ~1.5 Mbps stereo. Quantizes to 16 bits, otherwise exact.
+    S16,
+    /// 32-bit float, the samples exactly as captured ("raw"): ~3.1 Mbps stereo.
+    F32,
+}
+
+impl PcmFormat {
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            PcmFormat::S16 => 2,
+            PcmFormat::F32 => 4,
+        }
+    }
+}
+
+/// Uncompressed little-endian PCM, for LANs with bandwidth to spare.
 ///
 /// Concealment repeats the last frame with a fade-out, which hides a
 /// single lost packet better than a hard drop to silence.
-#[derive(Default)]
-pub struct PcmS16Codec {
+pub struct PcmCodec {
+    format: PcmFormat,
+    channels: usize,
     last: Vec<Sample>,
 }
 
-impl AudioCodec for PcmS16Codec {
+impl PcmCodec {
+    pub fn new(format: PcmFormat, channels: u16) -> Self {
+        Self {
+            format,
+            channels: channels.max(1) as usize,
+            last: Vec::new(),
+        }
+    }
+}
+
+impl AudioCodec for PcmCodec {
     fn kind(&self) -> Codec {
-        Codec::PcmS16
+        match self.format {
+            PcmFormat::S16 => Codec::PcmS16,
+            PcmFormat::F32 => Codec::PcmF32,
+        }
     }
 
     fn encode(&mut self, pcm: &[Sample], out: &mut Vec<u8>) -> Result<(), CodecError> {
         out.clear();
-        out.reserve(pcm.len() * 2);
-        for &s in pcm {
-            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-            out.extend_from_slice(&v.to_le_bytes());
+        out.reserve(pcm.len() * self.format.bytes_per_sample());
+        match self.format {
+            PcmFormat::S16 => {
+                for &s in pcm {
+                    let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            PcmFormat::F32 => {
+                for &s in pcm {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
         }
         Ok(())
     }
 
     fn decode(&mut self, payload: &[u8], out: &mut Vec<Sample>) -> Result<(), CodecError> {
+        self.packet_samples(payload)?;
         let start = out.len();
-        out.extend(
-            payload
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32),
-        );
+        match self.format {
+            PcmFormat::S16 => out.extend(
+                payload
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32),
+            ),
+            PcmFormat::F32 => out.extend(
+                payload
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            ),
+        }
         self.last.clear();
         self.last.extend_from_slice(&out[start..]);
         Ok(())
@@ -122,6 +176,19 @@ impl AudioCodec for PcmS16Codec {
         out.extend_from_slice(&self.last);
         Ok(())
     }
+
+    fn packet_samples(&self, payload: &[u8]) -> Result<usize, CodecError> {
+        let frame_bytes = self.format.bytes_per_sample() * self.channels;
+        if payload.is_empty() || payload.len() % frame_bytes != 0 {
+            return Err(CodecError(format!(
+                "{:?} payload of {} bytes is not a whole number of {}-byte frames",
+                self.format,
+                payload.len(),
+                frame_bytes
+            )));
+        }
+        Ok(payload.len() / self.format.bytes_per_sample())
+    }
 }
 
 #[cfg(test)]
@@ -130,7 +197,7 @@ mod tests {
 
     #[test]
     fn pcm_roundtrip_is_close() {
-        let mut c = PcmS16Codec::default();
+        let mut c = PcmCodec::new(PcmFormat::S16, 2);
         let pcm: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.01).sin() * 0.8).collect();
         let mut wire = Vec::new();
         c.encode(&pcm, &mut wire).unwrap();
@@ -143,8 +210,34 @@ mod tests {
     }
 
     #[test]
+    fn raw_roundtrip_is_bit_exact() {
+        let mut c = PcmCodec::new(PcmFormat::F32, 2);
+        let pcm: Vec<f32> = (0..288).map(|i| ((i as f32) * 0.37).sin() * 0.9).collect();
+        let mut wire = Vec::new();
+        c.encode(&pcm, &mut wire).unwrap();
+        assert_eq!(wire.len(), 288 * 4);
+        assert_eq!(c.packet_samples(&wire).unwrap(), 288);
+        let mut back = Vec::new();
+        c.decode(&wire, &mut back).unwrap();
+        assert_eq!(back, pcm);
+    }
+
+    #[test]
+    fn rejects_truncated_pcm_payloads() {
+        let mut c = PcmCodec::new(PcmFormat::F32, 2);
+        assert!(c.decode(&[0u8; 12], &mut Vec::new()).is_err()); // 1.5 stereo frames
+        assert!(c.packet_samples(&[]).is_err());
+        assert_eq!(
+            PcmCodec::new(PcmFormat::S16, 2)
+                .packet_samples(&[0u8; 8])
+                .unwrap(),
+            4
+        );
+    }
+
+    #[test]
     fn conceal_fades_last_frame() {
-        let mut c = PcmS16Codec::default();
+        let mut c = PcmCodec::new(PcmFormat::S16, 2);
         let mut wire = Vec::new();
         c.encode(&[0.5; 4], &mut wire).unwrap();
         c.decode(&wire, &mut Vec::new()).unwrap();
@@ -156,7 +249,9 @@ mod tests {
 
     #[test]
     fn factory_builds_pcm() {
-        let c = new_codec(Codec::PcmS16, &StreamConfig::default(), Default::default()).unwrap();
-        assert_eq!(c.kind(), Codec::PcmS16);
+        for kind in [Codec::PcmS16, Codec::PcmF32] {
+            let c = new_codec(kind, &StreamConfig::default(), Default::default()).unwrap();
+            assert_eq!(c.kind(), kind);
+        }
     }
 }

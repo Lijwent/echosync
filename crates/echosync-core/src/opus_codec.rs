@@ -93,6 +93,14 @@ impl AudioCodec for OpusCodec {
         Ok(())
     }
 
+    fn packet_samples(&self, payload: &[u8]) -> Result<usize, CodecError> {
+        Ok(self
+            .decoder
+            .get_nb_samples(payload)
+            .map_err(err("packet"))?
+            * self.channels)
+    }
+
     fn conceal(&mut self, samples: usize, out: &mut Vec<Sample>) -> Result<(), CodecError> {
         // An empty packet asks libopus for its packet loss concealment.
         self.scratch.resize(samples, 0.0);

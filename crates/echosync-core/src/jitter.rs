@@ -54,6 +54,17 @@ impl JitterBuffer {
         }
     }
 
+    /// Changes the depth to buffer before playout, e.g. when the sender's
+    /// frame duration changes. Takes effect the next time playout (re)starts.
+    pub fn set_target(&mut self, target_frames: usize) {
+        self.target_frames = target_frames.max(1);
+        self.max_frames = self.target_frames * 4 + 8;
+    }
+
+    pub fn target(&self) -> usize {
+        self.target_frames
+    }
+
     pub fn stats(&self) -> JitterStats {
         self.stats
     }

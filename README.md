@@ -24,6 +24,7 @@ M1 checklist:
 - [x] PipeWire monitor capture (tested against a local PipeWire 1.6 daemon)
 - [x] Silence fill while nothing plays, latency cap on the capture buffer
 - [x] Playback on the receiver: WASAPI (compiles; not yet run on Windows) and PipeWire (tested), paced by the device clock
+- [x] Raw mode (`--raw`, bit-exact f32) and 16-bit PCM (`--codec pcm`), sized to avoid IP fragmentation
 - [x] Opus codec (libopus 1.6, 192 kbps default, ~50 dB SNR on a test tone; loss hidden by Opus concealment)
 
 ## Building
@@ -57,8 +58,11 @@ cargo run -p echosync-cli -- send 192.168.1.20:47000
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
 
-# Codec: Opus by default (--bitrate in kbps); --codec pcm for lossless 1.5 Mbps
+# Codec: Opus by default (--bitrate in kbps)
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --bitrate 256
+# Raw mode: no encoding, the captured 32-bit float samples bit for bit (~3.1 Mbps)
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --raw
+# 16-bit PCM: no encoding, ~1.5 Mbps
 cargo run -p echosync-cli -- send 192.168.1.20:47000 --codec pcm
 
 # Test tone instead of system audio, with 5% simulated loss

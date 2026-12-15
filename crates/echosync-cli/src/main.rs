@@ -7,7 +7,8 @@
 //!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40] [--queue-ms 20]
 //!                    [--output system|none] [--device NAME] [--seconds N]
 //!   echosync send <host:port> [--source system|tone] [--device NAME]
-//!                 [--codec opus|pcm] [--bitrate 192] [--expected-loss 0]
+//!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
+//!                 [--bitrate 192] [--expected-loss 0]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
@@ -21,7 +22,7 @@ use echosync_core::{
     new_codec, AudioCodec, AudioSink, AudioSource, EncoderSettings, JitterBuffer, Playout,
     SineSource,
 };
-use echosync_proto::{AudioHeader, Codec, StreamConfig};
+use echosync_proto::{AudioHeader, Codec, StreamConfig, AUDIO_HEADER_LEN};
 use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -39,7 +40,8 @@ fn main() -> ExitCode {
                 "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N] [--queue-ms N] \
                  [--output system|none] [--device NAME] [--seconds N]\n  \
                  echosync send HOST:PORT [--source system|tone] [--device NAME] \
-                 [--codec opus|pcm] [--bitrate KBPS] [--expected-loss PCT] \
+                 [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
+                 [--expected-loss PCT] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]"
             );
@@ -56,6 +58,14 @@ fn main() -> ExitCode {
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Largest UDP payload that fits one Ethernet frame (1500 MTU − IPv4 − UDP).
+/// Bigger datagrams are fragmented, and losing any fragment loses the frame.
+const MAX_UNFRAGMENTED: usize = 1472;
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
 
 fn opt<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T>
 where
@@ -112,18 +122,31 @@ fn send(args: &[String]) -> Result<()> {
     let freq: f32 = opt(args, "--freq", 440.0)?;
     // Simulated loss, to see the receiver's concealment at work.
     let loss: f32 = opt(args, "--loss", 0.0)?;
-    let codec_name: String = opt(args, "--codec", "opus".to_string())?;
+    let codec_name: String = if flag(args, "--raw") {
+        "raw".to_string()
+    } else {
+        opt(args, "--codec", "opus".to_string())?
+    };
     let settings = EncoderSettings {
         bitrate: opt::<u32>(args, "--bitrate", 192)? * 1000,
         expected_loss_pct: opt(args, "--expected-loss", 0)?,
     };
-    let codec_kind = match codec_name.as_str() {
-        "opus" => Codec::Opus,
-        "pcm" => Codec::PcmS16,
-        other => return Err(format!("unknown --codec {other:?} (opus|pcm)").into()),
+    // Uncompressed frames use shorter durations so each one fits in a single
+    // unfragmented datagram (see MAX_UNFRAGMENTED).
+    let (codec_kind, default_frame_ms) = match codec_name.as_str() {
+        "opus" => (Codec::Opus, 10),
+        "pcm" => (Codec::PcmS16, 5), // 960 B per frame
+        "raw" => (Codec::PcmF32, 3), // 1152 B per frame
+        other => return Err(format!("unknown --codec {other:?} (opus|pcm|raw)").into()),
     };
-
-    let cfg = StreamConfig::default();
+    let cfg = StreamConfig {
+        codec: codec_kind,
+        frame_ms: opt(args, "--frame-ms", default_frame_ms)?,
+        ..StreamConfig::default()
+    };
+    if cfg.frame_ms == 0 {
+        return Err("--frame-ms must be at least 1".into());
+    }
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(target)?;
 
@@ -141,6 +164,15 @@ fn send(args: &[String]) -> Result<()> {
 
     let mut codec = new_codec(codec_kind, &cfg, settings)?;
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
+    if codec_kind != Codec::Opus {
+        let bytes = AUDIO_HEADER_LEN + frame_len * if codec_kind == Codec::PcmF32 { 4 } else { 2 };
+        if bytes > MAX_UNFRAGMENTED {
+            println!(
+                "warning: {bytes}-byte datagrams exceed {MAX_UNFRAGMENTED} bytes and will be \
+                 fragmented; use a smaller --frame-ms on lossy networks"
+            );
+        }
+    }
     let mut pcm = vec![0.0f32; frame_len];
     let mut sent_bytes = 0usize;
     let mut payload = Vec::new();
@@ -250,7 +282,8 @@ fn receive(args: &[String]) -> Result<()> {
     let seconds: f32 = opt(args, "--seconds", 0.0)?;
 
     let cfg = StreamConfig::default();
-    let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
+    // Interleaved samples per frame; follows the sender (see below).
+    let mut frame_len = cfg.samples_per_channel() * cfg.channels as usize;
     let playback_config = PlaybackConfig {
         sample_rate: cfg.sample_rate,
         channels: cfg.channels,
@@ -266,13 +299,18 @@ fn receive(args: &[String]) -> Result<()> {
 
     let socket = UdpSocket::bind(&bind)?;
     socket.set_nonblocking(true)?;
-    let mut jitter = JitterBuffer::new(buffer_ms / cfg.frame_ms as usize);
+    // Frames needed to cover buffer_ms, rounded up.
+    let target_frames = |frame_len: usize| {
+        let per_channel = (frame_len / cfg.channels as usize).max(1);
+        (buffer_ms * cfg.sample_rate as usize / 1000).div_ceil(per_channel)
+    };
+    let mut jitter = JitterBuffer::new(target_frames(frame_len));
     // Replaced by whatever codec the first packet header announces.
     let mut codec: Box<dyn AudioCodec> = new_codec(Codec::PcmS16, &cfg, Default::default())?;
     let mut decode_errors = 0u64;
     let mut rx_bytes = 0usize;
     let mut pcm = Vec::with_capacity(frame_len);
-    let silence = vec![0.0f32; frame_len];
+    let mut silence = vec![0.0f32; frame_len];
     let mut buf = [0u8; 65_536];
     let mut peak = 0.0f32;
 
@@ -305,6 +343,21 @@ fn receive(args: &[String]) -> Result<()> {
                                     eprintln!("dropping packet: {e}");
                                     continue;
                                 }
+                            }
+                        }
+                        // Follow the sender's frame duration (Opus 10 ms,
+                        // PCM 5 ms, raw 3 ms by default, or --frame-ms).
+                        if let Ok(n) = codec.packet_samples(payload) {
+                            if n != frame_len {
+                                frame_len = n;
+                                silence.resize(n, 0.0);
+                                jitter.set_target(target_frames(n));
+                                println!(
+                                    "frame size: {:.1} ms, jitter buffer {} frames",
+                                    (n / cfg.channels as usize) as f64 * 1000.0
+                                        / cfg.sample_rate as f64,
+                                    jitter.target()
+                                );
                             }
                         }
                         if h.is_marker() && jitter.depth() > 0 {

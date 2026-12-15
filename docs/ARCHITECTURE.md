@@ -61,7 +61,7 @@ new capture or playback backend.
 | Concern | Choice | Why |
 |---|---|---|
 | Core language | **Rust** | One codebase for Linux, Windows and Android (via NDK). No GC pauses on the audio path. Strong ecosystem: `cpal`, `opus`, `rubato`, `quinn`. |
-| Codec | **Opus** (default, 128–256 kbps, 10 ms frames) + **raw PCM s16/f32** (lossless LAN mode) | Opus is the standard for low-latency audio and has built-in loss concealment (PLC) and FEC. Raw PCM (~1.5 Mbps stereo s16) is fine on wired LAN. |
+| Codec | **Opus** (default, 128–256 kbps, 10 ms frames) + uncompressed **raw f32** (bit-exact, ~3.1 Mbps) / **PCM s16** (~1.5 Mbps) | Opus is the standard for low-latency audio and has built-in loss concealment (PLC) and FEC. Raw PCM (~1.5 Mbps stereo s16) is fine on wired LAN. |
 | Transport | **QUIC** (`quinn`) with **unreliable datagrams** for audio and a **reliable stream** for control | One UDP port, TLS 1.3 encryption built in, congestion signals included, and no head-of-line blocking for audio. Plain UDP+RTP is the fallback if QUIC overhead ever shows up in measurements. |
 | Discovery | **mDNS / DNS-SD** (`_echosync._udp.local`) | Zero configuration on the LAN. Android has `NsdManager`; desktop uses the `mdns-sd` crate. |
 | Pairing / trust | Self-signed cert per device + **6-digit PIN or QR code** on first pair, then pinned fingerprint (TOFU) | Encrypted without a CA or cloud account; blocks a neighbor on the same Wi‑Fi from listening. |
@@ -118,6 +118,18 @@ at a small cost in quality. In M2, receiver reports will set this
 automatically; DRED/redundant frames can be evaluated there if PLC is not enough.
 The receiver picks its decoder from the codec id in each packet header, so
 senders can switch between Opus and PCM without any negotiation.
+
+**Uncompressed modes (M1):** `--raw` sends the captured f32 samples bit for
+bit (verified end to end through PipeWire), and `--codec pcm` sends 16-bit
+integers. A 10 ms stereo frame would be 3.8 KB (raw) or 1.9 KB (PCM), larger
+than one Ethernet frame. UDP would then be fragmented, and losing any
+fragment loses the whole frame. So these modes default to **3 ms (raw,
+1168 B)** and **5 ms (PCM, 976 B)** frames, each fitting one datagram;
+`--frame-ms` overrides this, with a warning when a datagram would be fragmented.
+The receiver follows the sender's frame size, read from each payload, and
+keeps the jitter-buffer depth constant in milliseconds. Concealment in these
+modes is crude, a faded repeat of the previous frame, so they suit wired or
+clean networks. Opus PLC handles lossy Wi‑Fi much better.
 
 ## 4. Wire protocol
 
