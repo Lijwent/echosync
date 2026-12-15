@@ -1,0 +1,196 @@
+# EchoSync — Architecture Proposal
+
+EchoSync streams the audio a computer is playing (its *system output*) to another
+device, which plays it in real time.
+
+| Role         | Linux | Windows | Android |
+|--------------|:-----:|:-------:|:-------:|
+| **Sender**   | ✅ v1 | ✅ v1   | later (Android 10+ `AudioPlaybackCapture`) |
+| **Receiver** | ✅ v1 | ✅ v1   | ✅ v1 |
+
+## 1. Goals and non-goals
+
+**Goals**
+- Low latency on a LAN: target **≤ 60 ms** from the sender's speaker to the receiver's speaker, tunable from 20 to 200 ms.
+- Stable playback on Wi‑Fi: absorb jitter and packet loss without audible clicks.
+- No drift: the sender's and receiver's sound cards run on separate clocks, so the receiver must correct for the difference over time.
+- Encrypted by default, with simple pairing (PIN or QR code), and no cloud account needed.
+- One core codebase for every platform.
+
+**Non-goals (v1)**
+- Streaming over the internet or through NAT (LAN only, with manual IP as a fallback).
+- Video or A/V sync. Multi-room sample-accurate sync is a v2 stretch goal.
+- Being a DRM-compliant capture path (protected streams may come through silent; that is acceptable).
+
+## 2. High-level view
+
+```
+ ┌───────────────────────── SENDER (Linux / Windows) ─────────────────────────┐
+ │                                                                            │
+ │  ┌──────────────┐   PCM f32   ┌───────────┐  frames  ┌──────────────────┐  │
+ │  │ Capture      │───────────▶│ Resampler │────────▶│ Encoder          │  │
+ │  │ backend      │  ring buf   │ → 48 kHz  │  10 ms   │ Opus / raw PCM   │  │
+ │  │ WASAPI loop- │             └───────────┘          └────────┬─────────┘  │
+ │  │ back / Pipe- │                                             │ packets    │
+ │  │ Wire monitor │                                    ┌────────▼─────────┐  │
+ │  └──────────────┘                                    │ Session / Trans- │  │
+ │                                                      │ port (QUIC)      │  │
+ │  ┌──────────────┐  control (reliable stream)         │ · datagrams=audio│  │
+ │  │ Discovery    │◀──────────────────────────────────▶│ · stream=control │  │
+ │  │ mDNS         │                                    └────────┬─────────┘  │
+ └──┴──────────────┴─────────────────────────────────────────────┼────────────┘
+                                                                 │ UDP / LAN
+ ┌───────────────────── RECEIVER (Linux / Windows / Android) ────┼────────────┐
+ │                                                      ┌────────▼─────────┐  │
+ │                                                      │ Session/Transport│  │
+ │                                                      └────────┬─────────┘  │
+ │  ┌──────────────┐  PCM   ┌─────────────────┐  PCM   ┌────────▼─────────┐  │
+ │  │ Playback     │◀──────│ Drift corrector │◀──────│ Jitter buffer +  │  │
+ │  │ backend      │ ring   │ (adaptive       │        │ Decoder + PLC    │  │
+ │  │ WASAPI/Pipe- │ buf    │  resampling)    │        └──────────────────┘  │
+ │  │ Wire/AAudio  │        └─────────────────┘                              │
+ │  └──────────────┘                                                         │
+ └────────────────────────────────────────────────────────────────────────────┘
+```
+
+Each box is a separate component behind a trait, so a new platform only needs a
+new capture or playback backend.
+
+## 3. Technology choices
+
+| Concern | Choice | Why |
+|---|---|---|
+| Core language | **Rust** | One codebase for Linux, Windows and Android (via NDK). No GC pauses on the audio path. Strong ecosystem: `cpal`, `opus`, `rubato`, `quinn`. |
+| Codec | **Opus** (default, 128–256 kbps, 10 ms frames) + **raw PCM s16/f32** (lossless LAN mode) | Opus is the standard for low-latency audio and has built-in loss concealment (PLC) and FEC. Raw PCM (~1.5 Mbps stereo s16) is fine on wired LAN. |
+| Transport | **QUIC** (`quinn`) with **unreliable datagrams** for audio and a **reliable stream** for control | One UDP port, TLS 1.3 encryption built in, congestion signals included, and no head-of-line blocking for audio. Plain UDP+RTP is the fallback if QUIC overhead ever shows up in measurements. |
+| Discovery | **mDNS / DNS-SD** (`_echosync._udp.local`) | Zero configuration on the LAN. Android has `NsdManager`; desktop uses the `mdns-sd` crate. |
+| Pairing / trust | Self-signed cert per device + **6-digit PIN or QR code** on first pair, then pinned fingerprint (TOFU) | Encrypted without a CA or cloud account; blocks a neighbor on the same Wi‑Fi from listening. |
+| Resampling | `rubato` | High quality, and it supports changing the ratio continuously, which drift correction needs. |
+| Desktop UI | **Tauri** (Rust backend + web UI) with a tray icon; a CLI first | Reuses the Rust core directly; small binaries. |
+| Android app | **Kotlin + Jetpack Compose** UI; Rust core via **UniFFI** (JNI) | Native UX; audio and network logic stay shared. |
+
+### Platform audio backends
+
+| Platform | Capture (sender) | Playback (receiver) |
+|---|---|---|
+| **Windows** | **WASAPI loopback** on the default render endpoint (`AUDCLNT_STREAMFLAGS_LOOPBACK`, through `cpal` or the `wasapi` crate). On Win10 2004+, *process loopback* can capture one app only. | WASAPI shared mode (`cpal`) |
+| **Linux** | **PipeWire** (`pipewire-rs`): capture the default sink's *monitor*. Fallback: PulseAudio `*.monitor` source through `libpulse`. Option: create a virtual "EchoSync" sink so the user picks which apps get streamed. | PipeWire / PulseAudio / ALSA (`cpal`) |
+| **Android** | v2: `AudioPlaybackCapture` (Android 10+, needs MediaProjection consent; apps can opt out) | **AAudio / Oboe** in low-latency mode (`cpal` supports AAudio, or `oboe-rs`) |
+
+> ⚠️ Windows loopback produces **no data while nothing is playing**. The capture
+> backend must insert silence on a timer so the stream clock keeps running.
+
+## 4. Wire protocol
+
+### 4.1 Audio datagram (one per encoded frame)
+
+```
+ 0               1               2               3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++---------------+---------------+-------------------------------+
+| version (=1)  | flags         | stream_id                     |
++---------------+---------------+-------------------------------+
+| sequence number (u32, wraps)                                  |
++---------------------------------------------------------------+
+| media timestamp, in samples at 48 kHz (u64)                   |
+|                                                               |
++---------------------------------------------------------------+
+| payload (Opus packet or interleaved PCM)  ...                 |
+```
+
+- 16-byte header, big-endian.
+- `flags`: bit 0 = marker / discontinuity (stream restarted); bits 1–2 = codec hint.
+- The **sequence number** detects loss and reordering; the **timestamp** places the frame on the playback timeline and drives drift estimation.
+- The QUIC layer already encrypts and authenticates, so the header carries no MAC.
+
+### 4.2 Control messages (reliable stream, length-prefixed frames)
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `Hello { device_id, name, version, caps }` | both | Handshake and capability exchange |
+| `StreamConfig { codec, sample_rate, channels, frame_ms, bitrate }` | S → R | Describes the stream that is about to start |
+| `Start` / `Stop` / `Pause` | S → R | Stream lifecycle |
+| `Volume { gain }` / `Mute` | both | Remote volume |
+| `Report { loss_pct, jitter_ms, buffer_ms, drift_ppm }` | R → S | Feedback every second; the sender adapts the Opus bitrate and FEC |
+| `Ping { t }` / `Pong { t, t_recv }` | both | RTT measurement (and clock offset later, for multi-room) |
+
+Messages are serialized with `postcard` (serde, compact binary).
+
+## 5. Receiver: the hard part
+
+Most of the quality comes from three receiver mechanisms.
+
+1. **Adaptive jitter buffer**
+   - Orders packets by sequence number and drops duplicates and late packets.
+   - Target depth = `max(min_latency, k × measured_jitter)`, between about 20 and 200 ms. It grows quickly when jitter rises and shrinks slowly when it falls.
+   - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or plays faded silence (PCM).
+2. **Clock drift compensation**
+   - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
+   - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
+3. **Real-time-safe playback callback**
+   - The audio device callback only reads from a lock-free SPSC ring buffer (`rtrb`). It never allocates, locks or does I/O.
+   - Decoding and resampling run on a separate high-priority thread (MMCSS "Pro Audio" on Windows, `SCHED_FIFO`/rtkit on Linux, `AudioAttributes` performance mode on Android).
+
+### Latency budget (LAN, Opus, 10 ms frames)
+
+| Stage | Typical |
+|---|---|
+| Capture buffer (WASAPI/PipeWire period) | 10 ms |
+| Encoder frame | 10 ms |
+| Network (Wi‑Fi) | 2–10 ms |
+| Jitter buffer target | 20–40 ms |
+| Playback buffer (AAudio low-latency / WASAPI) | 5–20 ms |
+| **Total** | **≈ 50–90 ms** (wired + PCM: ≈ 30 ms) |
+
+## 6. Code layout
+
+```
+echosync/
+├── Cargo.toml                    # workspace
+├── crates/
+│   ├── echosync-proto/           # wire formats: audio header, control messages (no I/O)
+│   ├── echosync-core/            # traits AudioSource/AudioSink/Codec, jitter buffer,
+│   │                             # drift controller, sender/receiver pipelines
+│   ├── echosync-net/             # QUIC transport, pairing, mDNS discovery      (next)
+│   ├── echosync-audio/           # platform capture/playback backends (cfg per OS) (next)
+│   ├── echosync-cli/             # `echosync send` / `echosync receive`
+│   └── echosync-ffi/             # UniFFI bindings for Android                  (later)
+├── apps/
+│   ├── desktop/                  # Tauri tray app                                (later)
+│   └── android/                  # Kotlin/Compose app + Rust core .so            (later)
+└── docs/
+```
+
+Rules:
+- `proto` and `core` stay pure and need no OS features, so they are unit tested on every CI runner.
+- Everything platform-specific lives in `echosync-audio` behind `#[cfg(target_os)]` and implements the `AudioSource` / `AudioSink` traits.
+- The CLI and both apps are thin shells around the same `Sender` / `Receiver` pipeline objects.
+
+## 7. Security model
+
+- Each device creates an Ed25519 key and a self-signed certificate on first launch.
+- **Pairing:** the receiver shows a 6-digit PIN or a QR code (fingerprint + IP + port). The sender proves it knows the code through a PAKE (SPAKE2), and both sides then pin each other's certificate fingerprint.
+- Unpaired devices may be listed by discovery, but they cannot open a stream.
+- By default the receiver only accepts LAN-local source addresses.
+
+## 8. Roadmap
+
+| Milestone | Content | Done when |
+|---|---|---|
+| **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
+| **M1 – Desktop MVP** | WASAPI loopback + PipeWire capture, `cpal` playback, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
+| **M2 – Robustness** | Adaptive jitter buffer, drift PI controller, PLC/FEC, receiver reports | 1-hour Wi‑Fi session with no underruns and drift corrected |
+| **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
+| **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
+| **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink) | Non-technical user can set it up in under a minute |
+| **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
+
+## 9. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Wi‑Fi power saving on Android causes bursty delivery | Hold a `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`), use a foreground service, and let the jitter buffer adapt |
+| Linux has PipeWire, PulseAudio and ALSA | Use PipeWire first and the Pulse monitor as fallback; detect at runtime |
+| Windows loopback is silent while idle | Inject silence on a timer (see §3) |
+| The sample rate of the capture device changes (for example, a USB DAC is plugged in) | Listen for device-change events, restart capture, and send a `marker` flag plus a new `StreamConfig` |
+| Bluetooth headphones on the receiver add 150–250 ms | Show the device latency in the UI; offer a latency offset setting |

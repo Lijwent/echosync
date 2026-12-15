@@ -1,0 +1,10 @@
+[package]
+name = "echosync-core"
+description = "EchoSync audio pipeline: traits, codecs, jitter buffer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+echosync-proto.workspace = true

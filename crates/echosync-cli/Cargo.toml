@@ -1,0 +1,15 @@
+[package]
+name = "echosync-cli"
+description = "EchoSync command-line sender/receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "echosync"
+path = "src/main.rs"
+
+[dependencies]
+echosync-proto.workspace = true
+echosync-core.workspace = true
