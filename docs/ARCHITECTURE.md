@@ -77,8 +77,21 @@ new capture or playback backend.
 | **Linux** | **PipeWire** (`pipewire-rs`): capture the default sink's *monitor*. Fallback: PulseAudio `*.monitor` source through `libpulse`. Option: create a virtual "EchoSync" sink so the user picks which apps get streamed. | PipeWire / PulseAudio / ALSA (`cpal`) |
 | **Android** | v2: `AudioPlaybackCapture` (Android 10+, needs MediaProjection consent; apps can opt out) | **AAudio / Oboe** in low-latency mode (`cpal` supports AAudio, or `oboe-rs`) |
 
-> ⚠️ Windows loopback produces **no data while nothing is playing**. The capture
-> backend must insert silence on a timer so the stream clock keeps running.
+> ⚠️ Windows loopback produces **no data while nothing is playing**, and a
+> suspended PipeWire sink stops its monitor. The shared capture buffer
+> (`echosync-audio::CapturedStream`) fills frames that are overdue by more than
+> 50 ms with silence, at wall-clock pace, and resumes following the device clock
+> as soon as data returns. It also drops audio buffered beyond 200 ms, so
+> latency stays bounded.
+
+**Capture implementation (M1):** both backends request **f32 / 48 kHz / stereo**
+from the OS: PipeWire's adapter converts via `EnumFormat`, and WASAPI converts via
+`AUTOCONVERTPCM`. That means no resampler is needed on the sender yet. Each
+backend runs its own thread (the PipeWire main loop, or a WASAPI event loop
+that waits up to 5 ms and so doubles as a polling fallback). The thread writes
+to a lock-free `rtrb` ring buffer and never allocates in the real-time path.
+PipeWire uses `stream.capture.sink = true` and asks for a 10 ms quantum through
+`node.latency`.
 
 ## 4. Wire protocol
 
@@ -152,7 +165,7 @@ echosync/
 │   ├── echosync-core/            # traits AudioSource/AudioSink/Codec, jitter buffer,
 │   │                             # drift controller, sender/receiver pipelines
 │   ├── echosync-net/             # QUIC transport, pairing, mDNS discovery      (next)
-│   ├── echosync-audio/           # platform capture/playback backends (cfg per OS) (next)
+│   ├── echosync-audio/           # platform capture/playback backends (cfg per OS)
 │   ├── echosync-cli/             # `echosync send` / `echosync receive`
 │   └── echosync-ffi/             # UniFFI bindings for Android                  (later)
 ├── apps/
@@ -178,7 +191,7 @@ Rules:
 | Milestone | Content | Done when |
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
-| **M1 – Desktop MVP** | WASAPI loopback + PipeWire capture, `cpal` playback, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
+| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, `cpal` playback, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** | Adaptive jitter buffer, drift PI controller, PLC/FEC, receiver reports | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |

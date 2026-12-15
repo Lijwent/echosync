@@ -21,7 +21,12 @@ pub struct SineSource {
 
 impl SineSource {
     pub fn new(sample_rate: u32, channels: u16, freq: f32) -> Self {
-        Self { sample_rate, channels, freq, phase: 0.0 }
+        Self {
+            sample_rate,
+            channels,
+            freq,
+            phase: 0.0,
+        }
     }
 }
 

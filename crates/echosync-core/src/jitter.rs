@@ -111,7 +111,10 @@ impl JitterBuffer {
         match self.packets.remove(&next) {
             Some(payload) => {
                 self.stats.played += 1;
-                Playout::Frame { sequence: next, payload }
+                Playout::Frame {
+                    sequence: next,
+                    payload,
+                }
             }
             None => {
                 self.stats.missing += 1;
@@ -140,9 +143,18 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                Playout::Frame { sequence: 10, payload: vec![10] },
-                Playout::Frame { sequence: 11, payload: vec![11] },
-                Playout::Frame { sequence: 12, payload: vec![12] },
+                Playout::Frame {
+                    sequence: 10,
+                    payload: vec![10]
+                },
+                Playout::Frame {
+                    sequence: 11,
+                    payload: vec![11]
+                },
+                Playout::Frame {
+                    sequence: 12,
+                    payload: vec![12]
+                },
             ]
         );
     }
@@ -165,7 +177,13 @@ mod tests {
         let mut jb = JitterBuffer::new(2);
         jb.push(u32::MAX, vec![1]);
         jb.push(0, vec![2]);
-        assert!(matches!(jb.pop(), Playout::Frame { sequence: u32::MAX, .. }));
+        assert!(matches!(
+            jb.pop(),
+            Playout::Frame {
+                sequence: u32::MAX,
+                ..
+            }
+        ));
         assert!(matches!(jb.pop(), Playout::Frame { sequence: 0, .. }));
     }
 
@@ -175,7 +193,13 @@ mod tests {
         jb.push(5, vec![5]);
         jb.push(1_000_000, vec![9]);
         assert_eq!(jb.stats().resets, 1);
-        assert!(matches!(jb.pop(), Playout::Frame { sequence: 1_000_000, .. }));
+        assert!(matches!(
+            jb.pop(),
+            Playout::Frame {
+                sequence: 1_000_000,
+                ..
+            }
+        ));
     }
 
     #[test]

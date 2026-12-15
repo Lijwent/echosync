@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 echosync-proto.workspace = true
 echosync-core.workspace = true
+echosync-audio.workspace = true

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/echosync-proto", "crates/echosync-core", "crates/echosync-cli"]
+members = [
+    "crates/echosync-proto",
+    "crates/echosync-core",
+    "crates/echosync-audio",
+    "crates/echosync-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +16,4 @@ rust-version = "1.80"
 [workspace.dependencies]
 echosync-proto = { path = "crates/echosync-proto" }
 echosync-core = { path = "crates/echosync-core" }
+echosync-audio = { path = "crates/echosync-audio" }

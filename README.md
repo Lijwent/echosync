@@ -10,18 +10,49 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M0 (skeleton)
+## Status: M1 in progress
 
 | Crate | Role |
 |---|---|
 | `echosync-proto` | Wire format: 16-byte audio header, stream config |
 | `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with concealment, jitter buffer |
-| `echosync-cli` | `echosync send` / `echosync receive` (test tone over UDP for now) |
+| `echosync-audio` | System-output capture: **WASAPI loopback** (Windows), **PipeWire sink monitor** (Linux) |
+| `echosync-cli` | `echosync send` / `receive` / `capture` |
+
+M1 checklist:
+- [x] WASAPI loopback capture (compiles; not yet run on Windows hardware)
+- [x] PipeWire monitor capture (tested against a local PipeWire 1.6 daemon)
+- [x] Silence fill while nothing plays, latency cap on the capture buffer
+- [ ] Playback on the receiver (`cpal`)
+- [ ] Opus codec
+
+## Building
+
+**Linux** needs the PipeWire headers and libclang (for bindgen):
+
+```sh
+sudo apt install pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev   # Debian/Ubuntu
+sudo dnf install pkgconf clang-devel pipewire-devel                                 # Fedora
+```
+
+**Windows** needs only the Rust toolchain (MSVC or GNU).
+
+## Usage
 
 ```sh
 cargo test
-cargo run -p echosync-cli -- receive --bind 0.0.0.0:47000
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --seconds 10 --loss 0.05
-```
 
-Next up (M1): real capture (WASAPI loopback, PipeWire) and playback (`cpal`), plus Opus.
+# Receiver (prints stats; no playback yet)
+cargo run -p echosync-cli -- receive --bind 0.0.0.0:47000
+
+# Sender: stream what this machine is playing
+cargo run -p echosync-cli -- send 192.168.1.20:47000
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
+
+# Test tone instead of system audio, with 5% simulated loss
+cargo run -p echosync-cli -- send 192.168.1.20:47000 --source tone --seconds 10 --loss 0.05
+
+# Check capture locally: record 5 s of system output to a WAV file
+cargo run -p echosync-cli -- capture out.wav --seconds 5
+```

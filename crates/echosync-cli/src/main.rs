@@ -1,12 +1,17 @@
 //! `echosync` command-line tool.
 //!
-//! M0: streams a test tone over plain UDP so that the protocol, codec and
-//! jitter buffer can be exercised end to end before the real capture and
-//! playback backends exist.
+//! M1 (in progress): `send` streams the system audio output (WASAPI loopback
+//! on Windows, PipeWire monitor on Linux) or a test tone over plain UDP.
+//! `receive` does not play audio yet; it reports what it receives.
 //!
 //!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40]
-//!   echosync send <host:port> [--seconds 10] [--freq 440] [--loss 0.0]
+//!   echosync send <host:port> [--source system|tone] [--device NAME]
+//!                 [--seconds N] [--freq 440] [--loss 0.0]
+//!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
+mod wav;
+
+use echosync_audio::{open_system_capture, CaptureConfig, CapturedStream};
 use echosync_core::{AudioCodec, AudioSource, JitterBuffer, PcmS16Codec, Playout, SineSource};
 use echosync_proto::{AudioHeader, StreamConfig};
 use std::net::UdpSocket;
@@ -20,10 +25,13 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("send") => send(&args[1..]),
         Some("receive") => receive(&args[1..]),
+        Some("capture") => capture(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N]\n  \
-                 echosync send HOST:PORT [--seconds N] [--freq HZ] [--loss P]"
+                 echosync send HOST:PORT [--source system|tone] [--device NAME] \
+                 [--seconds N] [--freq HZ] [--loss P]\n  \
+                 echosync capture OUT.wav [--seconds N] [--device NAME]"
             );
             return ExitCode::from(2);
         }
@@ -45,7 +53,9 @@ where
 {
     match args.iter().position(|a| a == name) {
         Some(i) => {
-            let v = args.get(i + 1).ok_or_else(|| format!("{name} needs a value"))?;
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{name} needs a value"))?;
             Ok(v.parse()?)
         }
         None => Ok(default),
@@ -60,7 +70,10 @@ struct Ticker {
 
 impl Ticker {
     fn new(period: Duration) -> Self {
-        Self { next: Instant::now(), period }
+        Self {
+            next: Instant::now(),
+            period,
+        }
     }
     fn wait(&mut self) {
         self.next += self.period;
@@ -70,9 +83,22 @@ impl Ticker {
     }
 }
 
+fn capture_config(args: &[String]) -> Result<CaptureConfig> {
+    let cfg = StreamConfig::default();
+    let device: String = opt(args, "--device", String::new())?;
+    Ok(CaptureConfig {
+        sample_rate: cfg.sample_rate,
+        channels: cfg.channels,
+        device: (!device.is_empty()).then_some(device),
+        ..CaptureConfig::default()
+    })
+}
+
 fn send(args: &[String]) -> Result<()> {
     let target = args.first().ok_or("send needs a HOST:PORT target")?;
-    let seconds: f32 = opt(args, "--seconds", 10.0)?;
+    let source_kind: String = opt(args, "--source", "system".to_string())?;
+    // 0 = until Ctrl-C.
+    let seconds: f32 = opt(args, "--seconds", 0.0)?;
     let freq: f32 = opt(args, "--freq", 440.0)?;
     // Simulated loss, to see the receiver's concealment at work.
     let loss: f32 = opt(args, "--loss", 0.0)?;
@@ -81,7 +107,18 @@ fn send(args: &[String]) -> Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(target)?;
 
-    let mut source = SineSource::new(cfg.sample_rate, cfg.channels, freq);
+    // A real capture is paced by the sound card; the test tone by a timer.
+    let mut capture: Option<CapturedStream> = None;
+    let mut tone = SineSource::new(cfg.sample_rate, cfg.channels, freq);
+    match source_kind.as_str() {
+        "system" => {
+            capture = Some(open_system_capture(capture_config(args)?)?);
+            println!("capturing system audio output");
+        }
+        "tone" => println!("sending a {freq} Hz test tone"),
+        other => return Err(format!("unknown --source {other:?} (system|tone)").into()),
+    }
+
     let mut codec = PcmS16Codec::default();
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
     let mut pcm = vec![0.0f32; frame_len];
@@ -90,10 +127,18 @@ fn send(args: &[String]) -> Result<()> {
     let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
     let mut dropped = 0u32;
 
-    println!("sending {seconds}s of {freq} Hz to {target} ({frames} frames of {} ms)", cfg.frame_ms);
+    println!("streaming to {target} in {} ms frames", cfg.frame_ms);
     let mut ticker = Ticker::new(Duration::from_millis(cfg.frame_ms as u64));
-    for seq in 0..frames {
-        source.read(&mut pcm)?;
+    let mut last_report = Instant::now();
+    let mut seq: u32 = 0;
+    while frames == 0 || seq < frames {
+        match capture.as_mut() {
+            Some(c) => c.read(&mut pcm)?,
+            None => {
+                ticker.wait();
+                tone.read(&mut pcm)?;
+            }
+        }
         codec.encode(&pcm, &mut payload);
         let ts = seq as u64 * cfg.samples_per_channel() as u64;
         let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
@@ -108,9 +153,52 @@ fn send(args: &[String]) -> Result<()> {
         } else {
             socket.send(&header.encode_packet(&payload))?;
         }
-        ticker.wait();
+        seq = seq.wrapping_add(1);
+
+        if let Some(c) = &capture {
+            if last_report.elapsed() >= Duration::from_secs(1) {
+                let s = c.stats();
+                let total = (s.captured + s.silence_filled).max(1) as f32;
+                println!(
+                    "sent={seq} captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
+                    100.0 * s.captured as f32 / total,
+                    100.0 * s.silence_filled as f32 / total,
+                    c.buffered().as_millis(),
+                    s.dropped_for_latency,
+                    s.overrun
+                );
+                last_report = Instant::now();
+            }
+        }
     }
-    println!("done: {frames} frames, {dropped} dropped on purpose");
+    println!("done: {seq} frames, {dropped} dropped on purpose");
+    Ok(())
+}
+
+/// Records the system output to a WAV file: checks capture without a network.
+fn capture(args: &[String]) -> Result<()> {
+    let path = args.first().ok_or("capture needs an output .wav path")?;
+    let seconds: f32 = opt(args, "--seconds", 5.0)?;
+    let config = capture_config(args)?;
+    let mut stream = open_system_capture(config.clone())?;
+
+    let frame_len = (config.sample_rate / 100) as usize * config.channels as usize;
+    let total_frames = (seconds * 100.0) as usize;
+    let mut all = Vec::with_capacity(total_frames * frame_len);
+    let mut buf = vec![0.0f32; frame_len];
+    println!("recording {seconds}s of system audio to {path}");
+    for _ in 0..total_frames {
+        stream.read(&mut buf)?;
+        all.extend_from_slice(&buf);
+    }
+    let peak = all.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+    let s = stream.stats();
+    drop(stream);
+    wav::write_f32(path, config.sample_rate, config.channels, &all)?;
+    println!(
+        "wrote {path}: peak={peak:.3} captured={} silence-filled={} dropped={} overrun={} (samples per channel)",
+        s.captured, s.silence_filled, s.dropped_for_latency, s.overrun
+    );
     Ok(())
 }
 
@@ -165,7 +253,14 @@ fn receive(args: &[String]) -> Result<()> {
             let s = jitter.stats();
             println!(
                 "rx={} played={} concealed={} late={} dup={} resets={} depth={} peak={:.2}",
-                s.received, s.played, s.missing, s.late, s.duplicate, s.resets, jitter.depth(), peak
+                s.received,
+                s.played,
+                s.missing,
+                s.late,
+                s.duplicate,
+                s.resets,
+                jitter.depth(),
+                peak
             );
             peak = 0.0;
             last_report = Instant::now();
