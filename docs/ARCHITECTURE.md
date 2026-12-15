@@ -73,8 +73,8 @@ new capture or playback backend.
 
 | Platform | Capture (sender) | Playback (receiver) |
 |---|---|---|
-| **Windows** | **WASAPI loopback** on the default render endpoint (`AUDCLNT_STREAMFLAGS_LOOPBACK`, through `cpal` or the `wasapi` crate). On Win10 2004+, *process loopback* can capture one app only. | WASAPI shared mode (`cpal`) |
-| **Linux** | **PipeWire** (`pipewire-rs`): capture the default sink's *monitor*. Fallback: PulseAudio `*.monitor` source through `libpulse`. Option: create a virtual "EchoSync" sink so the user picks which apps get streamed. | PipeWire / PulseAudio / ALSA (`cpal`) |
+| **Windows** | **WASAPI loopback** on the default render endpoint (`AUDCLNT_STREAMFLAGS_LOOPBACK`, `wasapi` crate). On Win10 2004+, *process loopback* can capture one app only. | WASAPI shared mode, event-driven (`wasapi` crate) |
+| **Linux** | **PipeWire** (`pipewire-rs`): capture the default sink's *monitor*. Fallback: PulseAudio `*.monitor` source through `libpulse`. Option: create a virtual "EchoSync" sink so the user picks which apps get streamed. | PipeWire output stream (`pipewire` crate); PulseAudio fallback later |
 | **Android** | v2: `AudioPlaybackCapture` (Android 10+, needs MediaProjection consent; apps can opt out) | **AAudio / Oboe** in low-latency mode (`cpal` supports AAudio, or `oboe-rs`) |
 
 > ⚠️ Windows loopback produces **no data while nothing is playing**, and a
@@ -83,6 +83,22 @@ new capture or playback backend.
 > 50 ms with silence, at wall-clock pace, and resumes following the device clock
 > as soon as data returns. It also drops audio buffered beyond 200 ms, so
 > latency stays bounded.
+
+**Why native APIs instead of `cpal` (decided in M1):** `cpal` reaches Linux through
+ALSA, which adds a dependency and a conversion layer on PipeWire systems. It also
+cannot ask the OS to resample, so EchoSync would need its own resampler whenever
+the device does not run at 48 kHz. Talking to PipeWire and WASAPI directly
+reuses the capture code and lets the OS convert formats. Android will use
+AAudio (through `cpal` or `oboe`) in M4.
+
+**Playback implementation (M1):** the receiver writes decoded PCM into a
+lock-free queue (`echosync-audio::PlaybackStream`), and the device callback
+drains it, padding with silence and counting underruns if it runs dry. The
+**device clock paces playout:** the receive loop pulls one frame from the jitter
+buffer whenever the queue drops below `--queue-ms` (default 20 ms). It does not
+pull on a timer. Any rate mismatch between the sender's and receiver's clocks
+therefore shows up as a slowly drifting jitter-buffer depth, which is exactly
+the signal the M2 drift controller will act on.
 
 **Capture implementation (M1):** both backends request **f32 / 48 kHz / stereo**
 from the OS: PipeWire's adapter converts via `EnumFormat`, and WASAPI converts via
@@ -191,7 +207,7 @@ Rules:
 | Milestone | Content | Done when |
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
-| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, `cpal` playback, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
+| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus, plain UDP | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** | Adaptive jitter buffer, drift PI controller, PLC/FEC, receiver reports | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |

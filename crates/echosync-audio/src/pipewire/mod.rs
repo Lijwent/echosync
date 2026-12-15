@@ -1,0 +1,161 @@
+//! PipeWire backends (Linux).
+//!
+//! PipeWire objects are not `Send`, so each stream gets a dedicated thread
+//! that owns its main loop. A `pipewire::channel` tells that loop to quit when
+//! the stream handle is dropped.
+//!
+//! Both directions fix the stream format to F32LE at the requested rate and
+//! channel count. PipeWire's adapter converts to and from the graph format,
+//! so no resampling happens in EchoSync.
+
+pub(crate) mod capture;
+pub(crate) mod playback;
+
+use crate::backend::{self, AudioError, BackendState};
+use pipewire as pw;
+use pw::spa;
+use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
+use pw::spa::param::format::{MediaSubtype, MediaType};
+use pw::spa::param::format_utils;
+use pw::spa::pod::Pod;
+use std::any::Any;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+/// Stops the PipeWire thread when dropped.
+pub(crate) struct Guard {
+    quit: Option<pw::channel::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(quit) = self.quit.take() {
+            let _ = quit.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub(crate) fn err(what: &'static str) -> impl Fn(pw::Error) -> String {
+    move |e| format!("{what}: {e}")
+}
+
+/// Starts a PipeWire thread. `setup` runs on that thread: it creates and
+/// connects the stream, and returns whatever must stay alive while it runs.
+pub(crate) fn start(
+    thread_name: &str,
+    state: Arc<BackendState>,
+    setup: impl FnOnce(pw::core::CoreRc) -> Result<Box<dyn Any>, String> + Send + 'static,
+) -> Result<Guard, AudioError> {
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let thread = backend::spawn(thread_name, state, move |ready| {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(err("main loop"))?;
+        let context = pw::context::ContextRc::new(&mainloop, None).map_err(err("context"))?;
+        let core = context.connect_rc(None).map_err(err(
+            "cannot connect to the PipeWire daemon (is PipeWire running?)",
+        ))?;
+        let keep_alive = setup(core)?;
+        let ml = mainloop.clone();
+        let _quit = quit_rx.attach(mainloop.loop_(), move |()| ml.quit());
+        let _ = ready.send(Ok(()));
+        mainloop.run();
+        drop(keep_alive);
+        Ok(())
+    })?;
+    Ok(Guard {
+        quit: Some(quit_tx),
+        thread: Some(thread),
+    })
+}
+
+/// Common stream properties; `role` is "Capture" or "Playback".
+pub(crate) fn stream_props(
+    category: &str,
+    node_name: &str,
+    sample_rate: u32,
+    device: Option<&str>,
+) -> pw::properties::PropertiesBox {
+    let mut props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => category,
+        *pw::keys::MEDIA_ROLE => "Music",
+        *pw::keys::APP_NAME => "EchoSync",
+        *pw::keys::NODE_NAME => node_name,
+        // Ask for a 10 ms quantum: lower latency and smaller bursts.
+        *pw::keys::NODE_LATENCY => format!("{}/{}", sample_rate / 100, sample_rate),
+    };
+    if let Some(device) = device {
+        props.insert(*pw::keys::TARGET_OBJECT, device);
+    }
+    props
+}
+
+/// Checks a negotiated `Format` param against what we asked for.
+/// Returns `None` for params that are not a raw audio format.
+pub(crate) fn negotiated_format(id: u32, param: Option<&Pod>) -> Option<(u32, u32)> {
+    let param = param?;
+    if id != spa::param::ParamType::Format.as_raw() {
+        return None;
+    }
+    let Ok((MediaType::Audio, MediaSubtype::Raw)) = format_utils::parse_format(param) else {
+        return None;
+    };
+    let mut info = AudioInfoRaw::default();
+    info.parse(param).ok()?;
+    Some((info.rate(), info.channels()))
+}
+
+/// Serializes an `EnumFormat` pod fixing F32LE / rate / channels.
+pub(crate) fn format_param(rate: u32, channels: u16) -> Result<Vec<u8>, String> {
+    let mut info = AudioInfoRaw::new();
+    info.set_format(AudioFormat::F32LE);
+    info.set_rate(rate);
+    info.set_channels(channels as u32);
+    let mut position = [0u32; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
+    match channels {
+        1 => position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO,
+        2 => {
+            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        }
+        _ => {} // unpositioned: PipeWire maps channels in order
+    }
+    info.set_position(position);
+
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .map_err(|e| format!("format pod: {e:?}"))
+}
+
+/// Connects `stream` with the fixed format and the usual flags.
+pub(crate) fn connect(
+    stream: &pw::stream::Stream,
+    direction: spa::utils::Direction,
+    rate: u32,
+    channels: u16,
+) -> Result<(), String> {
+    let format_pod = format_param(rate, channels)?;
+    let mut params = [Pod::from_bytes(&format_pod).ok_or("invalid format pod")?];
+    stream
+        .connect(
+            direction,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(err("stream connect"))
+}

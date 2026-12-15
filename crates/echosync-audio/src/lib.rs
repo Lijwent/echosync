@@ -1,21 +1,29 @@
 //! Platform audio backends for EchoSync.
 //!
 //! - **Capture (sender):** [`open_system_capture`] records what the machine is
-//!   playing. On Windows it uses WASAPI loopback on the default render device.
-//!   On Linux it uses a PipeWire stream connected to the default sink's monitor.
-//! - **Playback (receiver):** M1, next step.
+//!   playing: WASAPI loopback on Windows, the default sink's monitor through
+//!   PipeWire on Linux. Read it through [`CapturedStream`] (an `AudioSource`).
+//! - **Playback (receiver):** [`open_system_playback`] opens the default
+//!   output: WASAPI on Windows, PipeWire on Linux. Write to it through
+//!   [`PlaybackStream`] (an `AudioSink`).
 //!
-//! Each backend runs its own capture thread and feeds a lock-free ring buffer.
-//! The pipeline reads from it through [`CapturedStream`], which implements
-//! [`echosync_core::AudioSource`].
+//! Every backend runs its own thread and exchanges audio with the caller
+//! through a lock-free `rtrb` ring buffer. The OS converts to and from the
+//! fixed stream format, f32 at the configured rate and channel count.
 
+mod backend;
 mod capture;
-mod stream;
+mod capture_stream;
+mod playback;
+mod playback_stream;
 
 #[cfg(target_os = "linux")]
-mod pipewire_capture;
+mod pipewire;
 #[cfg(windows)]
-mod wasapi_capture;
+mod wasapi;
 
-pub use capture::{open_system_capture, CaptureConfig, CaptureError};
-pub use stream::{CaptureStats, CapturedStream};
+pub use backend::AudioError;
+pub use capture::{open_system_capture, CaptureConfig};
+pub use capture_stream::{CaptureStats, CapturedStream};
+pub use playback::{open_null_playback, open_system_playback, PlaybackConfig};
+pub use playback_stream::{PlaybackStats, PlaybackStream};

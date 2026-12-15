@@ -16,14 +16,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 |---|---|
 | `echosync-proto` | Wire format: 16-byte audio header, stream config |
 | `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with concealment, jitter buffer |
-| `echosync-audio` | System-output capture: **WASAPI loopback** (Windows), **PipeWire sink monitor** (Linux) |
+| `echosync-audio` | Capture of the system output (**WASAPI loopback** / **PipeWire sink monitor**) and playback (**WASAPI** / **PipeWire**) |
 | `echosync-cli` | `echosync send` / `receive` / `capture` |
 
 M1 checklist:
 - [x] WASAPI loopback capture (compiles; not yet run on Windows hardware)
 - [x] PipeWire monitor capture (tested against a local PipeWire 1.6 daemon)
 - [x] Silence fill while nothing plays, latency cap on the capture buffer
-- [ ] Playback on the receiver (`cpal`)
+- [x] Playback on the receiver: WASAPI (compiles; not yet run on Windows) and PipeWire (tested), paced by the device clock
 - [ ] Opus codec
 
 ## Building
@@ -42,8 +42,9 @@ sudo dnf install pkgconf clang-devel pipewire-devel                             
 ```sh
 cargo test
 
-# Receiver (prints stats; no playback yet)
+# Receiver: plays on the default output (--output none: discard, for headless tests)
 cargo run -p echosync-cli -- receive --bind 0.0.0.0:47000
+cargo run -p echosync-cli -- receive --buffer-ms 60 --queue-ms 20 --device "Headphones"
 
 # Sender: stream what this machine is playing
 cargo run -p echosync-cli -- send 192.168.1.20:47000

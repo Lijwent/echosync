@@ -11,33 +11,18 @@
 //! - **The consumer falls behind.** Anything buffered beyond `max_buffered`
 //!   is dropped, so latency cannot grow without bound.
 
-use crate::capture::{CaptureConfig, CaptureError};
+use crate::backend::{AudioError, BackendState};
+use crate::capture::CaptureConfig;
 use echosync_core::{AudioSource, Sample};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Counters shared between the backend thread and the reader.
-#[derive(Debug, Default)]
-pub(crate) struct SharedState {
-    /// Samples the backend could not push because the ring was full.
-    pub overrun_samples: AtomicU64,
-    /// Set by the backend when it stops because of an error.
-    pub error: Mutex<Option<String>>,
-}
-
-impl SharedState {
-    pub fn fail(&self, msg: impl Into<String>) {
-        let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
-        slot.get_or_insert(msg.into());
-    }
-}
 
 /// Producer half handed to a backend thread.
 pub(crate) struct CaptureWriter {
     producer: Producer<Sample>,
-    pub shared: Arc<SharedState>,
+    pub shared: Arc<BackendState>,
 }
 
 impl CaptureWriter {
@@ -51,9 +36,12 @@ impl CaptureWriter {
             b.copy_from_slice(&samples[a.len()..n]);
             chunk.commit_all();
         }
+        self.shared
+            .processed_samples
+            .fetch_add(samples.len() as u64, Ordering::Relaxed);
         if n < samples.len() {
             self.shared
-                .overrun_samples
+                .xrun_samples
                 .fetch_add((samples.len() - n) as u64, Ordering::Relaxed);
         }
     }
@@ -78,7 +66,7 @@ pub struct CaptureStats {
 /// gets filled with silence. Dropping the stream stops the backend.
 pub struct CapturedStream {
     consumer: Consumer<Sample>,
-    shared: Arc<SharedState>,
+    shared: Arc<BackendState>,
     sample_rate: u32,
     channels: u16,
     silence_after: Duration,
@@ -96,7 +84,7 @@ impl CapturedStream {
     /// started, hands back a guard that stops it on drop via [`Self::finish`].
     pub(crate) fn channel(config: &CaptureConfig) -> (CaptureWriter, PendingStream) {
         let (producer, consumer) = RingBuffer::new(config.ring_capacity());
-        let shared = Arc::new(SharedState::default());
+        let shared = Arc::new(BackendState::default());
         let writer = CaptureWriter {
             producer,
             shared: shared.clone(),
@@ -117,7 +105,7 @@ impl CapturedStream {
     pub fn stats(&self) -> CaptureStats {
         let ch = self.channels as u64;
         CaptureStats {
-            overrun: self.shared.overrun_samples.load(Ordering::Relaxed) / ch,
+            overrun: self.shared.xrun_samples.load(Ordering::Relaxed) / ch,
             ..self.stats
         }
     }
@@ -129,11 +117,10 @@ impl CapturedStream {
     }
 
     fn check_backend(&self) -> std::io::Result<()> {
-        let err = self.shared.error.lock().unwrap_or_else(|e| e.into_inner());
-        match err.as_ref() {
-            Some(msg) => Err(CaptureError::Backend(msg.clone()).into()),
+        match self.shared.error() {
+            Some(msg) => Err(AudioError::Backend(msg).into()),
             None if self.consumer.is_abandoned() && self.consumer.is_empty() => {
-                Err(CaptureError::Backend("capture thread stopped".into()).into())
+                Err(AudioError::Backend("capture thread stopped".into()).into())
             }
             None => Ok(()),
         }
@@ -218,7 +205,7 @@ impl AudioSource for CapturedStream {
 /// A stream whose backend is not started yet.
 pub(crate) struct PendingStream {
     consumer: Consumer<Sample>,
-    shared: Arc<SharedState>,
+    shared: Arc<BackendState>,
     sample_rate: u32,
     channels: u16,
     silence_after: Duration,

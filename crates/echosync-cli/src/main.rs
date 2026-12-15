@@ -1,18 +1,24 @@
 //! `echosync` command-line tool.
 //!
 //! M1 (in progress): `send` streams the system audio output (WASAPI loopback
-//! on Windows, PipeWire monitor on Linux) or a test tone over plain UDP.
-//! `receive` does not play audio yet; it reports what it receives.
+//! on Windows, PipeWire monitor on Linux) or a test tone over plain UDP;
+//! `receive` plays it on the default output (WASAPI / PipeWire).
 //!
-//!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40]
+//!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40] [--queue-ms 20]
+//!                    [--output system|none] [--device NAME] [--seconds N]
 //!   echosync send <host:port> [--source system|tone] [--device NAME]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
 mod wav;
 
-use echosync_audio::{open_system_capture, CaptureConfig, CapturedStream};
-use echosync_core::{AudioCodec, AudioSource, JitterBuffer, PcmS16Codec, Playout, SineSource};
+use echosync_audio::{
+    open_null_playback, open_system_capture, open_system_playback, CaptureConfig, CapturedStream,
+    PlaybackConfig, PlaybackStream,
+};
+use echosync_core::{
+    AudioCodec, AudioSink, AudioSource, JitterBuffer, PcmS16Codec, Playout, SineSource,
+};
 use echosync_proto::{AudioHeader, StreamConfig};
 use std::net::UdpSocket;
 use std::process::ExitCode;
@@ -28,7 +34,8 @@ fn main() -> ExitCode {
         Some("capture") => capture(&args[1..]),
         _ => {
             eprintln!(
-                "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N]\n  \
+                "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N] [--queue-ms N] \
+                 [--output system|none] [--device NAME] [--seconds N]\n  \
                  echosync send HOST:PORT [--source system|tone] [--device NAME] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]"
@@ -205,24 +212,46 @@ fn capture(args: &[String]) -> Result<()> {
 fn receive(args: &[String]) -> Result<()> {
     let bind: String = opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?;
     let buffer_ms: usize = opt(args, "--buffer-ms", 40)?;
+    let output: String = opt(args, "--output", "system".to_string())?;
+    let device: String = opt(args, "--device", String::new())?;
+    // Audio kept queued in front of the device: absorbs scheduling hiccups of
+    // this loop. Adds directly to latency.
+    let queue_ms: u64 = opt(args, "--queue-ms", 20)?;
+    // 0 = until Ctrl-C.
+    let seconds: f32 = opt(args, "--seconds", 0.0)?;
 
     let cfg = StreamConfig::default();
-    let frame_period = Duration::from_millis(cfg.frame_ms as u64);
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
+    let playback_config = PlaybackConfig {
+        sample_rate: cfg.sample_rate,
+        channels: cfg.channels,
+        device: (!device.is_empty()).then_some(device),
+        ..PlaybackConfig::default()
+    };
+    let mut out: PlaybackStream = match output.as_str() {
+        "system" => open_system_playback(playback_config)?,
+        "none" => open_null_playback(playback_config)?,
+        other => return Err(format!("unknown --output {other:?} (system|none)").into()),
+    };
+    let queue_target = Duration::from_millis(queue_ms);
 
     let socket = UdpSocket::bind(&bind)?;
     socket.set_nonblocking(true)?;
     let mut jitter = JitterBuffer::new(buffer_ms / cfg.frame_ms as usize);
     let mut codec = PcmS16Codec::default();
     let mut pcm = Vec::with_capacity(frame_len);
+    let silence = vec![0.0f32; frame_len];
     let mut buf = [0u8; 65_536];
     let mut peak = 0.0f32;
 
-    println!("listening on {bind} (jitter buffer {buffer_ms} ms); Ctrl-C to stop");
-    let mut ticker = Ticker::new(frame_period);
+    println!(
+        "listening on {bind}, playing to {output} output \
+         (jitter buffer {buffer_ms} ms, device queue {queue_ms} ms); Ctrl-C to stop"
+    );
+    let started = Instant::now();
     let mut last_report = Instant::now();
-    loop {
-        // Drain everything that arrived since the last tick.
+    while seconds <= 0.0 || started.elapsed().as_secs_f32() < seconds {
+        // Drain everything that arrived.
         loop {
             match socket.recv(&mut buf) {
                 Ok(n) => match AudioHeader::decode_packet(&buf[..n]) {
@@ -239,20 +268,25 @@ fn receive(args: &[String]) -> Result<()> {
             }
         }
 
-        // Playout clock: one frame per period. Until playback backends exist,
-        // the decoded audio is only measured (peak level), not played.
-        pcm.clear();
-        match jitter.pop() {
-            Playout::Buffering => {}
-            Playout::Frame { payload, .. } => codec.decode(&payload, &mut pcm),
-            Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm),
+        // The device clock paces playout: pull one frame from the jitter
+        // buffer each time the device has drained one from its queue.
+        while out.queued() < queue_target {
+            pcm.clear();
+            match jitter.pop() {
+                Playout::Buffering => pcm.extend_from_slice(&silence),
+                Playout::Frame { payload, .. } => codec.decode(&payload, &mut pcm),
+                Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm),
+            }
+            peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
+            out.write(&pcm)?;
         }
-        peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
 
         if last_report.elapsed() >= Duration::from_secs(1) {
             let s = jitter.stats();
+            let o = out.stats();
             println!(
-                "rx={} played={} concealed={} late={} dup={} resets={} depth={} peak={:.2}",
+                "rx={} played={} concealed={} late={} dup={} resets={} depth={} \
+                 | out: queued={}ms underrun={}ms peak={:.2}",
                 s.received,
                 s.played,
                 s.missing,
@@ -260,11 +294,14 @@ fn receive(args: &[String]) -> Result<()> {
                 s.duplicate,
                 s.resets,
                 jitter.depth(),
+                out.queued().as_millis(),
+                o.underrun * 1000 / cfg.sample_rate as u64,
                 peak
             );
             peak = 0.0;
             last_report = Instant::now();
         }
-        ticker.wait();
+        std::thread::sleep(Duration::from_millis(2));
     }
+    Ok(())
 }

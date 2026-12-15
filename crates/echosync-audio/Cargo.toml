@@ -11,7 +11,7 @@ echosync-core.workspace = true
 rtrb = "0.4.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.10.1", features = ["v0_3_44"] }
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28.0"

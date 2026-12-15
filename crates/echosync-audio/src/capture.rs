@@ -1,5 +1,5 @@
-use crate::stream::CapturedStream;
-use std::fmt;
+use crate::backend::AudioError;
+use crate::capture_stream::CapturedStream;
 use std::time::Duration;
 
 /// What to capture and in which format.
@@ -43,49 +43,22 @@ impl CaptureConfig {
     }
 }
 
-#[derive(Debug)]
-pub enum CaptureError {
-    /// This OS has no capture backend (yet).
-    Unsupported,
-    /// The backend failed to start, or failed while running.
-    Backend(String),
-}
-
-impl fmt::Display for CaptureError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CaptureError::Unsupported => {
-                write!(f, "system audio capture is not supported on this OS")
-            }
-            CaptureError::Backend(msg) => write!(f, "capture backend error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for CaptureError {}
-
-impl From<CaptureError> for std::io::Error {
-    fn from(e: CaptureError) -> Self {
-        std::io::Error::other(e)
-    }
-}
-
 /// Starts capturing the system's audio output.
 ///
 /// Returns once the backend is running (or failed to start). Dropping the
 /// returned stream stops the capture thread.
-pub fn open_system_capture(config: CaptureConfig) -> Result<CapturedStream, CaptureError> {
+pub fn open_system_capture(config: CaptureConfig) -> Result<CapturedStream, AudioError> {
     #[cfg(target_os = "linux")]
     {
-        crate::pipewire_capture::open(config)
+        crate::pipewire::capture::open(config)
     }
     #[cfg(windows)]
     {
-        crate::wasapi_capture::open(config)
+        crate::wasapi::capture::open(config)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = config;
-        Err(CaptureError::Unsupported)
+        Err(AudioError::Unsupported)
     }
 }
