@@ -52,6 +52,9 @@ cargo test
 # Receiver: plays on the default output (--output none: discard, for headless tests)
 cargo run -p echosync-cli -- receive --bind 0.0.0.0:47000
 cargo run -p echosync-cli -- receive --buffer-ms 60 --queue-ms 20 --device "Headphones"
+# Jitter buffer adapts to the network by default (--min/--max-buffer-ms); clock drift is
+# corrected by tiny resampling. --no-drift keeps --raw streams bit-exact.
+cargo run -p echosync-cli -- receive --no-drift
 
 # Sender: stream what this machine is playing
 cargo run -p echosync-cli -- send 192.168.1.20:47000

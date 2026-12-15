@@ -4,12 +4,14 @@
 //! [`AudioSink`]; everything else in this crate is platform-independent.
 
 pub mod codec;
+pub mod drift;
 pub mod jitter;
 #[cfg(feature = "opus")]
 pub mod opus_codec;
 pub mod source;
 
 pub use codec::{new_codec, AudioCodec, CodecError, EncoderSettings, PcmCodec, PcmFormat};
+pub use drift::{DriftController, JitterEstimator, Resampler};
 pub use jitter::{JitterBuffer, JitterStats, Playout};
 pub use source::{AudioSource, SineSource};
 

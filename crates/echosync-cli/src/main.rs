@@ -4,7 +4,8 @@
 //! on Windows, PipeWire monitor on Linux) or a test tone over plain UDP;
 //! `receive` plays it on the default output (WASAPI / PipeWire).
 //!
-//!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms 40] [--queue-ms 20]
+//!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms auto|N] [--queue-ms 20]
+//!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
 //!                    [--output system|none] [--device NAME] [--seconds N]
 //!   echosync send <host:port> [--source system|tone] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
@@ -19,8 +20,8 @@ use echosync_audio::{
     PlaybackConfig, PlaybackStream,
 };
 use echosync_core::{
-    new_codec, AudioCodec, AudioSink, AudioSource, EncoderSettings, JitterBuffer, Playout,
-    SineSource,
+    new_codec, AudioCodec, AudioSink, AudioSource, DriftController, EncoderSettings, JitterBuffer,
+    JitterEstimator, Playout, Resampler, SineSource,
 };
 use echosync_proto::{AudioHeader, Codec, StreamConfig, AUDIO_HEADER_LEN};
 use std::net::UdpSocket;
@@ -37,7 +38,8 @@ fn main() -> ExitCode {
         Some("capture") => capture(&args[1..]),
         _ => {
             eprintln!(
-                "usage:\n  echosync receive [--bind ADDR] [--buffer-ms N] [--queue-ms N] \
+                "usage:\n  echosync receive [--bind ADDR] [--buffer-ms auto|N] [--min-buffer-ms N] \
+                 [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
                  [--output system|none] [--device NAME] [--seconds N]\n  \
                  echosync send HOST:PORT [--source system|tone] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
@@ -190,7 +192,12 @@ fn send(args: &[String]) -> Result<()> {
             String::new()
         }
     );
-    let mut ticker = Ticker::new(Duration::from_millis(cfg.frame_ms as u64));
+    // Test aid: run the tone's clock fast (+) or slow (−) to exercise the
+    // receiver's drift correction. Real captures follow the sound card.
+    let skew_ppm: f64 = opt(args, "--clock-skew-ppm", 0.0)?;
+    let mut ticker = Ticker::new(Duration::from_secs_f64(
+        cfg.frame_ms as f64 / 1000.0 / (1.0 + skew_ppm * 1e-6),
+    ));
     let mut last_report = Instant::now();
     let mut seq: u32 = 0;
     while frames == 0 || seq < frames {
@@ -272,7 +279,18 @@ fn capture(args: &[String]) -> Result<()> {
 
 fn receive(args: &[String]) -> Result<()> {
     let bind: String = opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?;
-    let buffer_ms: usize = opt(args, "--buffer-ms", 40)?;
+    // Jitter buffer: "auto" follows measured network jitter within
+    // [min, max]; a number fixes it.
+    let buffer_opt: String = opt(args, "--buffer-ms", "auto".to_string())?;
+    let fixed_buffer = match buffer_opt.as_str() {
+        "auto" => None,
+        n => Some(Duration::from_millis(n.parse()?)),
+    };
+    let min_buffer = Duration::from_millis(opt(args, "--min-buffer-ms", 20)?);
+    let max_buffer = Duration::from_millis(opt(args, "--max-buffer-ms", 200)?);
+    // Drift correction resamples slightly; --no-drift keeps raw streams bit-exact
+    // at the cost of an eventual buffer reset when the clocks drift apart.
+    let drift_enabled = !flag(args, "--no-drift");
     let output: String = opt(args, "--output", "system".to_string())?;
     let device: String = opt(args, "--device", String::new())?;
     // Audio kept queued in front of the device: absorbs scheduling hiccups of
@@ -299,12 +317,24 @@ fn receive(args: &[String]) -> Result<()> {
 
     let socket = UdpSocket::bind(&bind)?;
     socket.set_nonblocking(true)?;
-    // Frames needed to cover buffer_ms, rounded up.
-    let target_frames = |frame_len: usize| {
+    let mut buffer_target = fixed_buffer.unwrap_or(Duration::from_millis(40));
+    // Frames needed to cover `target`, rounded up.
+    let target_frames = |frame_len: usize, target: Duration| {
         let per_channel = (frame_len / cfg.channels as usize).max(1);
-        (buffer_ms * cfg.sample_rate as usize / 1000).div_ceil(per_channel)
+        ((target.as_secs_f64() * cfg.sample_rate as f64).ceil() as usize).div_ceil(per_channel)
     };
-    let mut jitter = JitterBuffer::new(target_frames(frame_len));
+    let frame_duration = |frame_len: usize| {
+        Duration::from_secs_f64((frame_len / cfg.channels as usize) as f64 / cfg.sample_rate as f64)
+    };
+    let mut jitter = JitterBuffer::new(target_frames(frame_len, buffer_target));
+    let mut estimator = JitterEstimator::new(cfg.sample_rate);
+    // The controller holds the *total* buffered audio (jitter buffer + device
+    // queue): it changes smoothly, while each part jumps by whole frames.
+    let mut drift = DriftController::new(buffer_target + queue_target, 2000);
+    let mut resampler = Resampler::new(cfg.channels);
+    let mut resampled = Vec::with_capacity(frame_len * 2);
+    let mut playing = false;
+    let mut last_tick = Instant::now();
     // Replaced by whatever codec the first packet header announces.
     let mut codec: Box<dyn AudioCodec> = new_codec(Codec::PcmS16, &cfg, Default::default())?;
     let mut decode_errors = 0u64;
@@ -316,7 +346,9 @@ fn receive(args: &[String]) -> Result<()> {
 
     println!(
         "listening on {bind}, playing to {output} output \
-         (jitter buffer {buffer_ms} ms, device queue {queue_ms} ms); Ctrl-C to stop"
+         (jitter buffer {buffer_opt} ms, device queue {queue_ms} ms, drift correction {}); \
+         Ctrl-C to stop",
+        if drift_enabled { "on" } else { "off" }
     );
     let started = Instant::now();
     let mut last_report = Instant::now();
@@ -329,6 +361,7 @@ fn receive(args: &[String]) -> Result<()> {
                         rx_bytes += n;
                         // decode_packet already validated the codec id.
                         let kind = h.codec()?;
+                        estimator.on_packet(started.elapsed(), h.timestamp);
                         if kind != codec.kind() {
                             match new_codec(kind, &cfg, Default::default()) {
                                 Ok(c) => {
@@ -351,7 +384,7 @@ fn receive(args: &[String]) -> Result<()> {
                             if n != frame_len {
                                 frame_len = n;
                                 silence.resize(n, 0.0);
-                                jitter.set_target(target_frames(n));
+                                jitter.set_target(target_frames(n, buffer_target));
                                 println!(
                                     "frame size: {:.1} ms, jitter buffer {} frames",
                                     (n / cfg.channels as usize) as f64 * 1000.0
@@ -372,11 +405,30 @@ fn receive(args: &[String]) -> Result<()> {
             }
         }
 
+        // Adaptive target: follow measured jitter, ignoring small changes.
+        if fixed_buffer.is_none() {
+            let t = estimator.target(frame_duration(frame_len), min_buffer, max_buffer);
+            if t.abs_diff(buffer_target) > Duration::from_millis(2) {
+                buffer_target = t;
+                jitter.set_target(target_frames(frame_len, t));
+                drift.set_target(t + queue_target);
+            }
+        }
+        // Drift: hold the jitter buffer at its target by nudging the playback rate.
+        let now = Instant::now();
+        let level = frame_duration(frame_len) * jitter.depth() as u32 + out.queued();
+        if drift_enabled && playing {
+            drift.update(level, now - last_tick);
+        }
+        last_tick = now;
+
         // The device clock paces playout: pull one frame from the jitter
         // buffer each time the device has drained one from its queue.
         while out.queued() < queue_target {
             pcm.clear();
-            match jitter.pop() {
+            let next = jitter.pop();
+            playing = !matches!(next, Playout::Buffering);
+            match next {
                 Playout::Buffering => pcm.extend_from_slice(&silence),
                 Playout::Frame { payload, .. } => {
                     if let Err(e) = codec.decode(&payload, &mut pcm) {
@@ -392,7 +444,13 @@ fn receive(args: &[String]) -> Result<()> {
                 Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm)?,
             }
             peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
-            out.write(&pcm)?;
+            if drift_enabled {
+                resampled.clear();
+                resampler.process(&pcm, drift.ratio(), &mut resampled);
+                out.write(&resampled)?;
+            } else {
+                out.write(&pcm)?;
+            }
         }
 
         if last_report.elapsed() >= Duration::from_secs(1) {
@@ -400,7 +458,8 @@ fn receive(args: &[String]) -> Result<()> {
             let o = out.stats();
             println!(
                 "rx={} ({:.0}kbps) played={} concealed={} late={} dup={} resets={} depth={} \
-                 bad={decode_errors} | out: queued={}ms underrun={}ms peak={:.2}",
+                 bad={decode_errors} | out: queued={}ms underrun={}ms peak={:.2} \
+                 | buffer: target={}ms level={}ms jitter={:.1}ms drift={:+.0}ppm",
                 s.received,
                 rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
                 s.played,
@@ -411,7 +470,11 @@ fn receive(args: &[String]) -> Result<()> {
                 jitter.depth(),
                 out.queued().as_millis(),
                 o.underrun * 1000 / cfg.sample_rate as u64,
-                peak
+                peak,
+                buffer_target.as_millis(),
+                level.saturating_sub(queue_target).as_millis(),
+                estimator.jitter().as_secs_f64() * 1e3,
+                drift.ppm()
             );
             peak = 0.0;
             rx_bytes = 0;
