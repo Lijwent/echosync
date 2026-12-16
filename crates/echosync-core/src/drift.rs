@@ -128,6 +128,16 @@ impl DriftController {
         self.ratio
     }
 
+    /// The buffer ran empty: playback consumed faster than audio arrived.
+    ///
+    /// Whatever the integral believes, it must not keep playing fast. Without
+    /// this the loop can lock into a cycle: the audio inserted to recover
+    /// from each underrun looks like a sender running fast, the integral
+    /// learns it, drains the buffer faster, and causes the next underrun.
+    pub fn on_underrun(&mut self) {
+        self.integral = self.integral.min(0.0);
+    }
+
     /// Current correction in ppm (positive = playing fast).
     pub fn ppm(&self) -> f64 {
         (1.0 - self.ratio) * 1e6

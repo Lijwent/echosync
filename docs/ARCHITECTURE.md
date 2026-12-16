@@ -78,11 +78,16 @@ new capture or playback backend.
 | **Android** | v2: `AudioPlaybackCapture` (Android 10+, needs MediaProjection consent; apps can opt out) | **AAudio / Oboe** in low-latency mode (`cpal` supports AAudio, or `oboe-rs`) |
 
 > ⚠️ Windows loopback produces **no data while nothing is playing**, and a
-> suspended PipeWire sink stops its monitor. The shared capture buffer
-> (`echosync-audio::CapturedStream`) fills frames that are overdue by more than
-> 50 ms with silence, at wall-clock pace, and resumes following the device clock
-> as soon as data returns. It also drops audio buffered beyond 200 ms, so
-> latency stays bounded.
+> suspended PipeWire sink stops its monitor. On Windows, the capture thread
+> therefore keeps a **silent render stream** open on the captured device (as
+> OBS does), so the engine keeps processing the endpoint and loopback delivers
+> silent packets at the device's pace. Without it, every pause in the audio
+> (end of a track, a video buffering) made a 50 ms hole and then a burst at the
+> receiver: an audible stutter, found in the first real Windows → Linux test.
+> As a fallback, the shared capture buffer (`echosync-audio::CapturedStream`)
+> fills frames that are overdue by more than 50 ms with silence, at wall-clock
+> pace, and follows the device clock again as soon as data returns. It also
+> drops audio buffered beyond 200 ms, so latency stays bounded.
 
 **Why native APIs instead of `cpal` (decided in M1):** `cpal` reaches Linux through
 ALSA, which adds a dependency and a conversion layer on PipeWire systems. It also
@@ -191,6 +196,7 @@ Most of the quality comes from three receiver mechanisms.
    - Orders packets by sequence number and drops duplicates and late packets.
    - Target depth = `max(min_latency, k × measured_jitter)`, between about 20 and 200 ms. It grows quickly when jitter rises and shrinks slowly when it falls.
    - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or extends the waveform by one pitch period (raw/PCM).
+   - When the buffer is **empty** (the sender stalled, or a Wi‑Fi burst is late), the frame is concealed the same way and the timeline moves on: if the frame arrives afterwards, it is dropped as late. A stall therefore costs a few concealed frames and leaves no extra latency. Two alternatives were worse. Refilling the buffer with silence is an audible gap. Stretching (concealing without moving on) adds latency at each stall; the drift controller learned it as clock drift and saturated at ±2000 ppm. Only after `2 × target + 2` empty frames in a row does playout stop and rebuffer.
 2. **Clock drift compensation**
    - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
    - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
@@ -279,6 +285,6 @@ Rules:
 |---|---|
 | Wi‑Fi power saving on Android causes bursty delivery | Hold a `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`), use a foreground service, and let the jitter buffer adapt |
 | Linux has PipeWire, PulseAudio and ALSA | Use PipeWire first and the Pulse monitor as fallback; detect at runtime |
-| Windows loopback is silent while idle | Inject silence on a timer (see §3) |
+| Windows loopback is silent while idle | Play a silent render stream on the captured device; silence fill as fallback (see §3) |
 | The sample rate of the capture device changes (for example, a USB DAC is plugged in) | Listen for device-change events, restart capture, and send a `marker` flag plus a new `StreamConfig` |
 | Bluetooth headphones on the receiver add 150–250 ms | Show the device latency in the UI; offer a latency offset setting |

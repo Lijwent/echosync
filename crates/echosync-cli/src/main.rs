@@ -404,7 +404,6 @@ fn receive(args: &[String]) -> Result<()> {
     let mut peer: Option<std::net::SocketAddr> = None;
     let mut highest_seq: Option<u32> = None;
     let mut pcm = Vec::with_capacity(frame_len);
-    let mut silence = vec![0.0f32; frame_len];
     let mut buf = [0u8; 65_536];
     let mut peak = 0.0f32;
 
@@ -447,7 +446,6 @@ fn receive(args: &[String]) -> Result<()> {
                         if let Ok(n) = codec.packet_samples(payload) {
                             if n != frame_len {
                                 frame_len = n;
-                                silence.resize(n, 0.0);
                                 jitter.set_target(target_frames(n, buffer_target));
                                 println!(
                                     "frame size: {:.1} ms, jitter buffer {} frames",
@@ -494,22 +492,18 @@ fn receive(args: &[String]) -> Result<()> {
         // buffer each time the device has drained one from its queue.
         while out.queued() < queue_target {
             pcm.clear();
-            let next = jitter.pop();
-            playing = !matches!(next, Playout::Buffering);
-            match next {
-                Playout::Buffering => pcm.extend_from_slice(&silence),
-                Playout::Frame { payload, .. } => {
-                    if let Err(e) = codec.decode(&payload, &mut pcm) {
-                        // A corrupt packet is treated like a lost one.
-                        decode_errors += 1;
-                        if decode_errors <= 5 {
-                            eprintln!("{e}");
-                        }
-                        pcm.clear();
-                        codec.conceal(frame_len, &mut pcm)?;
-                    }
-                }
-                Playout::Missing { .. } => codec.conceal(frame_len, &mut pcm)?,
+            let kind = next_frame(
+                &mut jitter,
+                codec.as_mut(),
+                frame_len,
+                &mut decode_errors,
+                &mut pcm,
+            )?;
+            playing = kind != Next::Buffering;
+            if kind == Next::Underrun {
+                // Ran dry: the frame was concealed; stop the drift
+                // controller from draining harder.
+                drift.on_underrun();
             }
             peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
             if drift_enabled {
@@ -525,13 +519,16 @@ fn receive(args: &[String]) -> Result<()> {
             let s = jitter.stats();
             let o = out.stats();
             println!(
-                "rx={} ({:.0}kbps) played={} concealed={} late={} dup={} resets={} depth={} \
-                 bad={decode_errors} | out: queued={}ms underrun={}ms peak={:.2} \
+                "rx={} ({:.0}kbps) played={} concealed={} underrun={} rebuffer={} late={} dup={} \
+                 resets={} depth={} \
+                 bad={decode_errors} | out: queued={}ms device-underrun={}ms peak={:.2} \
                  | buffer: target={}ms level={}ms jitter={:.1}ms drift={:+.0}ppm",
                 s.received,
                 rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
                 s.played,
                 s.missing,
+                s.underruns,
+                s.rebuffers,
                 s.late,
                 s.duplicate,
                 s.resets,
@@ -569,4 +566,55 @@ fn receive(args: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Not playing yet (or again): silence.
+    Buffering,
+    Audio,
+    /// Lost or undecodable: concealed by the codec.
+    Concealed,
+    /// The buffer ran dry: concealed.
+    Underrun,
+}
+
+/// Produces the next frame of playout into `pcm`.
+fn next_frame(
+    jitter: &mut JitterBuffer,
+    codec: &mut dyn AudioCodec,
+    frame_len: usize,
+    decode_errors: &mut u64,
+    pcm: &mut Vec<f32>,
+) -> Result<Next> {
+    Ok(match jitter.pop() {
+        Playout::Buffering => {
+            pcm.resize(pcm.len() + frame_len, 0.0);
+            Next::Buffering
+        }
+        Playout::Frame { payload, .. } => {
+            let start = pcm.len();
+            match codec.decode(&payload, pcm) {
+                Ok(()) => Next::Audio,
+                Err(e) => {
+                    // A corrupt packet is treated like a lost one.
+                    *decode_errors += 1;
+                    if *decode_errors <= 5 {
+                        eprintln!("{e}");
+                    }
+                    pcm.truncate(start);
+                    codec.conceal(frame_len, pcm)?;
+                    Next::Concealed
+                }
+            }
+        }
+        Playout::Missing { .. } => {
+            codec.conceal(frame_len, pcm)?;
+            Next::Concealed
+        }
+        Playout::Underrun { .. } => {
+            codec.conceal(frame_len, pcm)?;
+            Next::Underrun
+        }
+    })
 }

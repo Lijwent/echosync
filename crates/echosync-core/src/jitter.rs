@@ -18,6 +18,13 @@ pub enum Playout {
     Frame { sequence: u32, payload: Vec<u8> },
     /// The next frame never arrived in time; conceal it.
     Missing { sequence: u32 },
+    /// The buffer ran empty while playing (the sender stalled, or a burst is
+    /// late): conceal the frame. Its sequence number is consumed, so if it
+    /// arrives afterwards it is dropped as late. The playout timeline stays
+    /// put: a stall costs concealed frames, not extra latency, which is
+    /// better than refilling with silence (an audible gap) or stretching
+    /// (latency that would then have to be removed).
+    Underrun { sequence: u32 },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +35,11 @@ pub struct JitterStats {
     pub late: u64,
     pub duplicate: u64,
     pub resets: u64,
+    /// Frames concealed because the buffer was empty.
+    pub underruns: u64,
+    /// Times playout stopped and went back to buffering (silence) because
+    /// the buffer stayed empty for too long.
+    pub rebuffers: u64,
 }
 
 pub struct JitterBuffer {
@@ -37,6 +49,8 @@ pub struct JitterBuffer {
     packets: BTreeMap<u32, Vec<u8>>,
     next_seq: Option<u32>,
     playing: bool,
+    /// Consecutive [`Playout::Underrun`] frames.
+    starved: usize,
     stats: JitterStats,
 }
 
@@ -50,6 +64,7 @@ impl JitterBuffer {
             packets: BTreeMap::new(),
             next_seq: None,
             playing: false,
+            starved: 0,
             stats: JitterStats::default(),
         }
     }
@@ -79,6 +94,7 @@ impl JitterBuffer {
         self.packets.clear();
         self.next_seq = None;
         self.playing = false;
+        self.starved = 0;
         self.stats.resets += 1;
     }
 
@@ -102,6 +118,11 @@ impl JitterBuffer {
         }
     }
 
+    /// Consecutive empty frames concealed before giving up and rebuffering.
+    fn max_starved(&self) -> usize {
+        self.target_frames * 2 + 2
+    }
+
     /// Called once per frame period by the playout clock.
     pub fn pop(&mut self) -> Playout {
         let Some(next) = self.next_seq else {
@@ -114,10 +135,21 @@ impl JitterBuffer {
             self.playing = true;
         }
         if self.packets.is_empty() {
-            // Total underrun: go back to buffering instead of concealing forever.
+            // A short underrun (a late burst, clocks drifting apart) is
+            // concealed frame by frame. A long one is an outage: go back to
+            // buffering instead of concealing forever.
+            if self.starved < self.max_starved() {
+                self.starved += 1;
+                self.stats.underruns += 1;
+                self.next_seq = Some(next.wrapping_add(1));
+                return Playout::Underrun { sequence: next };
+            }
             self.playing = false;
+            self.starved = 0;
+            self.stats.rebuffers += 1;
             return Playout::Buffering;
         }
+        self.starved = 0;
         self.next_seq = Some(next.wrapping_add(1));
         match self.packets.remove(&next) {
             Some(payload) => {
@@ -214,10 +246,35 @@ mod tests {
     }
 
     #[test]
-    fn rebuffers_after_underrun() {
+    fn short_underrun_conceals_and_keeps_the_timeline() {
+        let mut jb = JitterBuffer::new(2);
+        jb.push(0, vec![0]);
+        jb.push(1, vec![1]);
+        assert!(matches!(jb.pop(), Playout::Frame { sequence: 0, .. }));
+        assert!(matches!(jb.pop(), Playout::Frame { sequence: 1, .. }));
+        assert_eq!(jb.pop(), Playout::Underrun { sequence: 2 });
+        // A burst after the stall: 2 is too late, 3 plays on time.
+        jb.push(2, vec![2]);
+        jb.push(3, vec![3]);
+        assert!(matches!(jb.pop(), Playout::Frame { sequence: 3, .. }));
+        let s = jb.stats();
+        assert_eq!((s.underruns, s.late, s.missing, s.rebuffers), (1, 1, 0, 0));
+    }
+
+    #[test]
+    fn rebuffers_after_long_underrun() {
         let mut jb = JitterBuffer::new(1);
         jb.push(0, vec![0]);
         assert!(matches!(jb.pop(), Playout::Frame { .. }));
+        // max_starved = 1 * 2 + 2 = 4 concealed frames, then silence.
+        for seq in 1..=4 {
+            assert_eq!(jb.pop(), Playout::Underrun { sequence: seq });
+        }
         assert_eq!(jb.pop(), Playout::Buffering);
+        assert_eq!(jb.stats().rebuffers, 1);
+        // Playout restarts once the target is reached again.
+        jb.push(5, vec![5]);
+        assert!(matches!(jb.pop(), Playout::Frame { sequence: 5, .. }));
+        assert_eq!(jb.stats().underruns, 4);
     }
 }

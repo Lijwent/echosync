@@ -4,15 +4,21 @@
 //! `wasapi` crate set `AUDCLNT_STREAMFLAGS_LOOPBACK`: we receive the mix the
 //! device is playing.
 //!
-//! Loopback delivers **no packets while nothing plays**. The thread keeps
-//! waiting, and [`CapturedStream`] fills the gap with silence.
+//! Loopback delivers **no packets while nothing plays**: the stream stops at
+//! the end of every sound and restarts with the next one. The receiver would
+//! see a hole of [`CaptureConfig::silence_after`] (50 ms) each time, then a
+//! burst, which is longer than its buffer: an audible stutter. So, like OBS,
+//! we keep a **silent render stream** open on the same device. The engine then
+//! processes the endpoint continuously and loopback delivers (silent) packets
+//! at the device's own pace. [`CapturedStream`]'s silence fill remains as a
+//! fallback if the keep-alive cannot be opened.
 
-use super::{err, open_client, start};
+use super::{err, open_client, start, OpenClient};
 use crate::backend::AudioError;
 use crate::capture::CaptureConfig;
 use crate::capture_stream::CapturedStream;
 use std::sync::atomic::Ordering;
-use wasapi::{Direction, WasapiError};
+use wasapi::{AudioRenderClient, Direction, WasapiError};
 
 /// Event wait timeout. Loopback event signalling is unreliable on some
 /// Windows builds, so the wait doubles as a 5 ms polling fallback.
@@ -36,11 +42,25 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
         let mut bytes = vec![0u8; c.buffer_frames * channels * 4];
         let mut samples = vec![0f32; c.buffer_frames * channels];
 
+        // Best effort: without it, capture still works, with gaps.
+        let keep_alive = match KeepAlive::open(&config) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                eprintln!(
+                    "warning: no silent keep-alive stream ({e}); expect gaps when audio pauses"
+                );
+                None
+            }
+        };
+
         c.client.start_stream().map_err(err("start stream"))?;
         let _ = ready.send(Ok(()));
 
         let result = (|| {
             while !stop.load(Ordering::Relaxed) {
+                if let Some(k) = &keep_alive {
+                    k.top_up()?;
+                }
                 // Drain every packet the engine has queued.
                 while capture
                     .get_next_packet_size()
@@ -65,7 +85,61 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
             Ok(())
         })();
         let _ = c.client.stop_stream();
+        if let Some(k) = &keep_alive {
+            let _ = k.open.client.stop_stream();
+        }
         result
     })?;
     Ok(pending.finish(Box::new(guard)))
+}
+
+/// A render stream on the captured device that plays silence forever.
+struct KeepAlive {
+    open: OpenClient,
+    render: AudioRenderClient,
+    zeros: Vec<u8>,
+}
+
+impl KeepAlive {
+    fn open(config: &CaptureConfig) -> Result<Self, String> {
+        let open = open_client(
+            config.device.as_deref(),
+            Direction::Render,
+            config.sample_rate,
+            config.channels,
+        )?;
+        let render = open
+            .client
+            .get_audiorenderclient()
+            .map_err(err("keep-alive render client"))?;
+        let zeros = vec![0u8; open.buffer_frames * config.channels as usize * 4];
+        render
+            .write_to_device(&zeros, None)
+            .map_err(err("keep-alive prefill"))?;
+        open.client
+            .start_stream()
+            .map_err(err("keep-alive start"))?;
+        Ok(Self {
+            open,
+            render,
+            zeros,
+        })
+    }
+
+    /// Refills the render buffer with silence. The capture loop wakes at
+    /// least every 5 ms, well within the device buffer (~10–20 ms).
+    fn top_up(&self) -> Result<(), String> {
+        let frames = self
+            .open
+            .client
+            .get_available_space_in_frames()
+            .map_err(err("keep-alive space"))? as usize;
+        if frames > 0 {
+            let bytes = frames * self.zeros.len() / self.open.buffer_frames;
+            self.render
+                .write_to_device(&self.zeros[..bytes], None)
+                .map_err(err("keep-alive write"))?;
+        }
+        Ok(())
+    }
 }
