@@ -10,7 +10,7 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M3 in progress (secure transport, discovery and pairing work; Windows side not yet run on real hardware)
+## Status: M3 done (secure transport, discovery and pairing, validated between a Windows and a Linux VM; WASAPI capture and playback not yet run on a real sound device)
 
 | Crate | Role |
 |---|---|
@@ -33,7 +33,8 @@ M3 checklist:
 - [x] Per-device certificate; 6-digit PIN pairing (SPAKE2, bound to both certificates), then pinned fingerprints
 - [x] mDNS discovery: `echosync send` with no address finds the receiver
 - [x] Automatic reconnection when the receiver restarts or the network drops
-- [ ] Validation between two real PCs (Windows ↔ Linux)
+- [x] Validation between two machines (Windows 11 VM ↔ Ubuntu 26.04 VM, both directions, test tone)
+- [ ] Automatic firewall rule: planned for M5's installers (see the roadmap)
 
 ## Building
 

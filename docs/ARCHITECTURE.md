@@ -351,6 +351,19 @@ Rules:
   117 kbps over the control stream. After the receiver restarted, the sender
   reconnected within about 1 s, with no PIN and no resets.
 
+  Between a Windows 11 VM and an Ubuntu 26.04 VM (Hyper-V, same subnet), in
+  both directions: discovery, PIN pairing by name, a 440 Hz tone over Opus
+  with 0 concealed frames and 0 loss, an RTT of 0.4–2.6 ms, and a later
+  reconnect without a PIN.
+- **Firewall:** the receiver needs inbound UDP on its port (47000). Windows
+  already allows inbound mDNS (built-in "mDNS (UDP-In)" rule), so discovery
+  works without a rule, but QUIC does not. Windows prompts "allow this app"
+  only in a desktop session, and only for the current network profile; on a
+  *Public* network, or when started over SSH, the packets are dropped
+  silently. The sender then reports "no answer from ...", naming the
+  firewall. The README gives the manual rule; M5's installers add it
+  automatically (§8).
+
 ## 8. Roadmap
 
 | Milestone | Content | Done when |
@@ -358,10 +371,27 @@ Rules:
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
 | **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
-| **M3 – Secure & discoverable** 🚧 | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅. Remaining: test between two real PCs | Zero-config pairing between two PCs |
+| **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
-| **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink) | Non-technical user can set it up in under a minute |
+| **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
+
+**M5 firewall setup:** a receiver should work on the first try, without the
+user finding the firewall settings. The app runs unelevated, so the rule is
+added by whatever already runs with admin rights, and only when missing:
+
+- **Windows installer** (MSI/NSIS, elevated): adds an inbound UDP allow rule
+  for `echosync.exe`, on all profiles, so *Public* networks work too. It
+  skips this if a rule for that program already exists, and removes it on
+  uninstall. No mDNS rule is needed (built in).
+- **Portable exe / CLI:** at receiver start, check the firewall (`INetFwPolicy2`)
+  for a rule allowing the program. If none matches the current profile, the
+  tray app offers to add it through one UAC prompt; the CLI prints the
+  command. Nothing is done if the firewall is off or a rule is present.
+- **Linux packages:** ship a firewalld service (`echosync.xml`: UDP 47000 and
+  mDNS) and a ufw application profile. They are installed but not enabled;
+  the post-install step enables them only if that firewall is active,
+  because most desktops have none.
 
 ## 9. Risks and mitigations
 
