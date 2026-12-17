@@ -10,7 +10,7 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M3 done (secure transport, discovery and pairing, validated between a Windows and a Linux VM; WASAPI capture and playback not yet run on a real sound device)
+## Status: M3 done (secure transport, discovery and pairing, validated between a Windows and a Linux VM)
 
 | Crate | Role |
 |---|---|
@@ -21,10 +21,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 | `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `capture` |
 
 M1 checklist:
-- [x] WASAPI loopback capture (compiles; not yet run on Windows hardware)
+- [x] WASAPI loopback capture (tested in a Windows 11 VM: YouTube audio heard on the Linux receiver)
 - [x] PipeWire monitor capture (tested against a local PipeWire 1.6 daemon)
 - [x] Silence fill while nothing plays, latency cap on the capture buffer
-- [x] Playback on the receiver: WASAPI (compiles; not yet run on Windows) and PipeWire (tested), paced by the device clock
+- [x] Playback on the receiver: WASAPI and PipeWire (both tested), paced by the device clock
 - [x] Raw mode (`--raw`, bit-exact f32) and 16-bit PCM (`--codec pcm`), sized to avoid IP fragmentation
 - [x] Opus codec (libopus 1.6, 192 kbps default, ~50 dB SNR on a test tone; loss hidden by Opus concealment)
 
@@ -33,7 +33,7 @@ M3 checklist:
 - [x] Per-device certificate; 6-digit PIN pairing (SPAKE2, bound to both certificates), then pinned fingerprints
 - [x] mDNS discovery: `echosync send` with no address finds the receiver
 - [x] Automatic reconnection when the receiver restarts or the network drops
-- [x] Validation between two machines (Windows 11 VM ↔ Ubuntu 26.04 VM, both directions, test tone)
+- [x] Validation between two machines (Windows 11 VM ↔ Ubuntu 26.04 VM, both directions, with WASAPI capture and playback on the Windows side)
 - [ ] Automatic firewall rule: planned for M5's installers (see the roadmap)
 
 ## Building

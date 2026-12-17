@@ -354,7 +354,11 @@ Rules:
   Between a Windows 11 VM and an Ubuntu 26.04 VM (Hyper-V, same subnet), in
   both directions: discovery, PIN pairing by name, a 440 Hz tone over Opus
   with 0 concealed frames and 0 loss, an RTT of 0.4–2.6 ms, and a later
-  reconnect without a PIN.
+  reconnect without a PIN. Run from the Windows desktop session, WASAPI
+  loopback captured and WASAPI playback played with 0 device underruns. (The
+  VM has no sound card: its audio device is the Hyper-V Enhanced Session's
+  "Remote Audio", which exists only in the logged-in desktop session, so
+  audio fails from an SSH session.)
 - **Firewall:** the receiver needs inbound UDP on its port (47000). Windows
   already allows inbound mDNS (built-in "mDNS (UDP-In)" rule), so discovery
   works without a rule, but QUIC does not. Windows prompts "allow this app"
@@ -369,7 +373,7 @@ Rules:
 | Milestone | Content | Done when |
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
-| **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
+| **M1 – Desktop MVP** ✅ | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅, validated in a Windows 11 VM ✅ | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
