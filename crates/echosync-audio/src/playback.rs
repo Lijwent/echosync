@@ -53,5 +53,15 @@ pub fn open_system_playback(config: PlaybackConfig) -> Result<PlaybackStream, Au
 
 /// Opens an output that discards audio at real-time pace (headless machines, tests).
 pub fn open_null_playback(config: PlaybackConfig) -> Result<PlaybackStream, AudioError> {
-    crate::playback_stream::open_null(config)
+    crate::playback_stream::open_null(config, None)
+}
+
+/// Like [`open_null_playback`], but hands each 10 ms period of interleaved
+/// samples, as it would have been played, to `tap` (on the output thread).
+/// Lets a receiver record its exact output for analysis.
+pub fn open_tapped_null_playback(
+    config: PlaybackConfig,
+    tap: impl FnMut(&[f32]) + Send + 'static,
+) -> Result<PlaybackStream, AudioError> {
+    crate::playback_stream::open_null(config, Some(Box::new(tap)))
 }

@@ -9,7 +9,7 @@
 //!   echosync receive [--bind 0.0.0.0:47000] [--name NAME] [--pair] [--no-mdns]
 //!                    [--allow-any-address] [--buffer-ms auto|N] [--queue-ms 20]
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
-//!                    [--output system|none] [--device NAME] [--seconds N]
+//!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
 //!                 [--source system|tone] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
@@ -23,8 +23,8 @@ mod remote;
 mod wav;
 
 use echosync_audio::{
-    open_null_playback, open_system_capture, open_system_playback, CaptureConfig, CapturedStream,
-    PlaybackConfig, PlaybackStream,
+    open_null_playback, open_system_capture, open_system_playback, open_tapped_null_playback,
+    CaptureConfig, CapturedStream, PlaybackConfig, PlaybackStream,
 };
 use echosync_core::{
     new_codec, AudioCodec, AudioSink, AudioSource, DriftController, EncoderSettings, JitterBuffer,
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
                 "usage:\n  echosync receive [--bind ADDR] [--name NAME] [--pair] [--no-mdns] \
                  [--allow-any-address] [--buffer-ms auto|N] [--min-buffer-ms N] \
                  [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
-                 [--output system|none] [--device NAME] [--seconds N]\n  \
+                 [--output system|none|wav:FILE] [--device NAME] [--seconds N]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
                  [--source system|tone] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
@@ -579,10 +579,20 @@ fn receive(args: &[String]) -> Result<()> {
         device: (!device.is_empty()).then_some(device),
         ..PlaybackConfig::default()
     };
+    // wav:FILE plays nowhere, at real-time pace, and records exactly what a
+    // device would have played (written on exit): for checking the output.
+    let recording = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let wav_path = output.strip_prefix("wav:").map(str::to_string);
     let mut out: PlaybackStream = match output.as_str() {
         "system" => open_system_playback(playback_config)?,
         "none" => open_null_playback(playback_config)?,
-        other => return Err(format!("unknown --output {other:?} (system|none)").into()),
+        _ if wav_path.is_some() => {
+            let rec = recording.clone();
+            open_tapped_null_playback(playback_config, move |period| {
+                rec.lock().unwrap().extend_from_slice(period)
+            })?
+        }
+        other => return Err(format!("unknown --output {other:?} (system|none|wav:FILE)").into()),
     };
     let queue_target = Duration::from_millis(queue_ms);
 
@@ -797,6 +807,15 @@ fn receive(args: &[String]) -> Result<()> {
             last_report = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+    if let Some(path) = wav_path {
+        drop(out);
+        let samples = std::mem::take(&mut *recording.lock().unwrap());
+        wav::write_f32(&path, cfg.sample_rate, cfg.channels, &samples)?;
+        println!(
+            "wrote {} s of output to {path}",
+            samples.len() / cfg.channels as usize / cfg.sample_rate as usize
+        );
     }
     Ok(())
 }

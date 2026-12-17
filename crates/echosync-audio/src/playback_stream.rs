@@ -167,9 +167,16 @@ impl AudioSink for PlaybackStream {
     }
 }
 
+/// Sees each period a null output "plays".
+pub(crate) type OutputTap = Box<dyn FnMut(&[Sample]) + Send>;
+
 /// An output that plays nothing: a thread drains the queue at real-time pace.
-/// Useful on headless machines and in tests.
-pub(crate) fn open_null(config: PlaybackConfig) -> Result<PlaybackStream, AudioError> {
+/// Useful on headless machines and in tests. `tap`, if any, sees every
+/// period exactly as a device would have played it.
+pub(crate) fn open_null(
+    config: PlaybackConfig,
+    mut tap: Option<OutputTap>,
+) -> Result<PlaybackStream, AudioError> {
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
@@ -193,6 +200,9 @@ pub(crate) fn open_null(config: PlaybackConfig) -> Result<PlaybackStream, AudioE
         let mut next = Instant::now();
         while !thread_stop.load(Ordering::Relaxed) {
             reader.fill(&mut buf);
+            if let Some(tap) = tap.as_mut() {
+                tap(&buf);
+            }
             next += period;
             if let Some(d) = next.checked_duration_since(Instant::now()) {
                 std::thread::sleep(d);
@@ -279,7 +289,7 @@ mod tests {
             max_queued: Duration::from_millis(500),
             ..config()
         };
-        let mut s = open_null(cfg).unwrap();
+        let mut s = open_null(cfg, None).unwrap();
         s.write(&vec![0.5; 2 * 4800]).unwrap(); // 100 ms
         std::thread::sleep(Duration::from_millis(50));
         let q = s.queued();

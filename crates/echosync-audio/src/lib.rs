@@ -25,5 +25,7 @@ mod wasapi;
 pub use backend::AudioError;
 pub use capture::{open_system_capture, CaptureConfig};
 pub use capture_stream::{CaptureStats, CapturedStream};
-pub use playback::{open_null_playback, open_system_playback, PlaybackConfig};
+pub use playback::{
+    open_null_playback, open_system_playback, open_tapped_null_playback, PlaybackConfig,
+};
 pub use playback_stream::{PlaybackStats, PlaybackStream};
