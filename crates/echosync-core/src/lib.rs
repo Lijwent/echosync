@@ -4,6 +4,7 @@
 //! [`AudioSink`]; everything else in this crate is platform-independent.
 
 pub mod adapt;
+pub mod analysis;
 pub mod codec;
 pub mod drift;
 pub mod jitter;
@@ -11,6 +12,7 @@ pub mod jitter;
 pub mod opus_codec;
 pub mod plc;
 pub mod source;
+pub mod wav;
 
 pub use adapt::RateAdapter;
 pub use codec::{new_codec, AudioCodec, CodecError, EncoderSettings, PcmCodec, PcmFormat};

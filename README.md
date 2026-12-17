@@ -18,7 +18,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 | `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with pitch-based concealment, jitter buffer, drift control, rate adaptation |
 | `echosync-audio` | Capture of the system output (**WASAPI loopback** / **PipeWire sink monitor**) and playback (**WASAPI** / **PipeWire**) |
 | `echosync-net` | QUIC transport (audio datagrams + control stream), device identity, PIN pairing, mDNS discovery |
-| `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `capture` |
+| `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `capture` / `compare` / `testsignal` |
 
 M1 checklist:
 - [x] WASAPI loopback capture (tested in a Windows 11 VM: YouTube audio heard on the Linux receiver)
@@ -98,6 +98,17 @@ cargo run -p echosync-cli -- send --source tone --seconds 10 --loss 0.05 --expec
 
 # Check capture locally: record 5 s of system output to a WAV file
 cargo run -p echosync-cli -- capture out.wav --seconds 5
+
+# Measure a whole path: send a known clip, record exactly what the receiver
+# plays, and compare (latency, drift, glitches with timestamps, quality,
+# bit-exactness for raw). Any 48 kHz WAV works as the clip, music included.
+cargo run -p echosync-cli -- testsignal clip.wav --seconds 10
+cargo run -p echosync-cli -- receive --output wav:out.wav --seconds 20
+cargo run -p echosync-cli -- send --source file:clip.wav
+cargo run -p echosync-cli -- compare clip.wav out.wav
+# Or play the clip on the sender (e.g. `pw-play clip.wav`) and send the system
+# audio as usual. A tone needs no reference:
+cargo run -p echosync-cli -- compare --tone 440 out.wav --max-glitches 0
 ```
 
 Identity and paired devices are stored in `~/.config/echosync` (Linux) or

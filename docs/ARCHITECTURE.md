@@ -238,6 +238,62 @@ works with differences.
 loss estimated at 7–9 %, expected loss set to 11–13 %, bitrate 192 → 64 kbps
 in 7 steps. On a clean link, no change.
 
+### Measuring the output (M2)
+
+Listening is not a reliable check (on the test VMs the audio is forwarded
+again before it reaches a speaker), and a pure tone shows only some
+faults. The receiver can therefore record exactly what it plays
+(`--output wav:FILE`: no device, real-time pace), the sender can stream a
+WAV file (`--source file:WAV`, paced like the tone, so runs repeat), and
+`echosync compare REF.wav OUT.wav` checks one against the other
+(`echosync-core::analysis`, no dependencies):
+
+- **Alignment:** the loudest 1 s of the reference is found in the output by
+  FFT cross-correlation, then 0.2 s blocks every 0.1 s are tracked near the
+  previous offset. Offset jumps over 1 ms (or 2500 ppm) are **timing jumps**
+  (skipped or repeated audio); between them a line is fitted, then refined
+  three times by resampling the output along it and re-measuring each
+  block. Knots on top of the line follow a rate that changes over time,
+  such as the drift controller settling. Reported: the offset at the start,
+  the drift (mean slope, ppm) and the wander (largest departure from the
+  line). On a synthetic 500 ppm stretch it measures 499.99 ppm, with the
+  offset within 0.001 sample.
+- **Comparison:** the output is resampled along the alignment (Lanczos,
+  a = 8), or copied when the offset is a whole number of samples, which also
+  gives a bit-exactness check. Per channel and 10 ms window: a **dropout**
+  or **distortion** when the error is above −10 dB of the window's energy
+  (or a quarter of a louder neighbour's, so that a codec's pre-echo before
+  an attack does not count), and **noise in silence** when the output
+  exceeds −40 dBFS where the reference is silent for ±20 ms. Neighbouring
+  events merge, across channels too. Swapped channels are detected.
+- **Quality:** segmental SNR (median and 5th percentile over non-silent
+  windows) and a log-spectral distance in third-octave bands, which stays
+  meaningful for Opus, whose waveform is not preserved.
+- **Tone mode:** `compare --tone 440 OUT.wav` needs no reference: per 5 ms
+  window, a least-squares sine fit flags amplitude dips, phase jumps and
+  residual spikes. `--max-glitches N` makes either mode fail a script.
+- **Test clip:** `echosync testsignal OUT.wav` writes a deterministic stereo
+  clip: melody (left) and chords (right) with harmonics, kick, snare and
+  hi-hat, silence at both ends, a 0.4 s gap and a left-only stretch. Its
+  noise is low-passed, since no practical resampler keeps energy near
+  Nyquist and that would read as distortion.
+- **Automated:** `echosync-cli/tests/e2e.rs` runs the real binary over
+  loopback, pairing and QUIC included, in about 15 s: raw without drift
+  correction is bit-exact (a packet delivered late under load is allowed
+  as one glitch); Opus has no glitches, a segmental SNR above 15 dB and a
+  spectral distance below 3 dB; 5 % loss shows up as glitches in proportion
+  to the dropped packets; raw with a +500 ppm sender clock stays clean.
+
+Measured: Opus at 192 kbps on the clip, 25–26 dB segmental SNR, 0.6–1.3 dB
+spectral distance, no glitches, both on loopback and from the Ubuntu VM
+(clip played with `pw-play`, captured from the system output) to the
+Windows VM. A raw loopback run was bit-exact except for one packet that
+arrived late (`underrun=1 late=1`), which `compare` located to the
+millisecond. The runs also show that playback starts with the buffer at
+about half its target (10 of 20 ms): the drift controller then plays
+600–900 ppm slow for the first ten seconds or so to fill it, inaudibly
+(about 1.5 cents) but with less jitter margin until then.
+
 ### Latency budget (LAN, Opus, 10 ms frames)
 
 | Stage | Typical |
@@ -257,7 +313,8 @@ echosync/
 ├── crates/
 │   ├── echosync-proto/           # wire formats: audio header, control messages (no I/O)
 │   ├── echosync-core/            # traits AudioSource/AudioSink/Codec, jitter buffer,
-│   │                             # drift controller, sender/receiver pipelines
+│   │                             # drift controller, sender/receiver pipelines,
+│   │                             # WAV files and offline output analysis
 │   ├── echosync-net/             # QUIC transport, identity, pairing, mDNS discovery
 │   ├── echosync-audio/           # platform capture/playback backends (cfg per OS)
 │   ├── echosync-cli/             # `echosync send` / `echosync receive`
@@ -404,7 +461,7 @@ Rules:
 |---|---|---|
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
 | **M1 – Desktop MVP** ✅ | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅, validated in a Windows 11 VM ✅ | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
-| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
+| **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅, end-to-end output comparison (`compare`, e2e tests) ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |

@@ -341,6 +341,7 @@ dependencies = [
  "echosync-net",
  "echosync-proto",
  "qrcode",
+ "tempfile",
 ]
 
 [[package]]

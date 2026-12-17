@@ -1,7 +1,7 @@
 //! `echosync` command-line tool.
 //!
 //! `send` streams the system audio output (WASAPI loopback on Windows,
-//! PipeWire monitor on Linux) or a test tone; `receive` plays it on the
+//! PipeWire monitor on Linux), a test tone or a WAV file; `receive` plays it on the
 //! default output (WASAPI / PipeWire). They talk over QUIC: audio in
 //! datagrams, control on a stream, encrypted and authenticated with pinned
 //! certificates after PIN pairing (M3). Receivers are found with mDNS.
@@ -11,16 +11,23 @@
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
-//!                 [--source system|tone] [--device NAME]
+//!                 [--source system|tone|file:WAV] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
+//!   echosync compare <ref.wav> <out.wav> [--max-glitches N]
+//!   echosync compare --tone 440 <out.wav> [--max-glitches N]
+//!   echosync testsignal <out.wav> [--seconds 10]
+//!
+//! `compare` checks what a receiver played (`--output wav:FILE`) against
+//! what was sent: latency, drift, glitches with timestamps, quality, and
+//! bit-exactness for raw streams.
 
+mod compare;
 mod remote;
-mod wav;
 
 use echosync_audio::{
     open_null_playback, open_system_capture, open_system_playback, open_tapped_null_playback,
@@ -46,6 +53,8 @@ fn main() -> ExitCode {
         Some("discover") => remote::discover(&args[1..]),
         Some("devices") => remote::devices(&args[1..]),
         Some("capture") => capture(&args[1..]),
+        Some("compare") => compare::run(&args[1..]),
+        Some("testsignal") => compare::testsignal(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  echosync receive [--bind ADDR] [--name NAME] [--pair] [--no-mdns] \
@@ -53,13 +62,16 @@ fn main() -> ExitCode {
                  [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
                  [--output system|none|wav:FILE] [--device NAME] [--seconds N]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
-                 [--source system|tone] [--device NAME] \
+                 [--source system|tone|file:WAV] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
-                 echosync capture OUT.wav [--seconds N] [--device NAME]"
+                 echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
+                 echosync compare REF.wav OUT.wav [--max-glitches N]\n  \
+                 echosync compare --tone HZ OUT.wav [--max-glitches N]\n  \
+                 echosync testsignal OUT.wav [--seconds N]"
             );
             return ExitCode::from(2);
         }
@@ -132,6 +144,69 @@ fn max_frame_ms(cfg: &StreamConfig, bytes_per_sample: usize, max: usize) -> u16 
     (max.saturating_sub(echosync_proto::AUDIO_HEADER_LEN) / per_ms) as u16
 }
 
+/// A WAV file played once, then silence. Paced by the sender's timer, like
+/// the tone, so runs are repeatable.
+struct FileSource {
+    samples: Vec<f32>,
+    pos: usize,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl FileSource {
+    fn open(path: &str, sample_rate: u32, channels: u16) -> Result<Self> {
+        let w = echosync_core::wav::read(path)?;
+        if w.sample_rate != sample_rate {
+            return Err(format!(
+                "{path} is {} Hz; the stream is {sample_rate} Hz (resample it first)",
+                w.sample_rate
+            )
+            .into());
+        }
+        let samples = match (w.channels, channels) {
+            (a, b) if a == b => w.samples,
+            (1, n) => w
+                .samples
+                .iter()
+                .flat_map(|&s| std::iter::repeat_n(s, n as usize))
+                .collect(),
+            (a, b) => return Err(format!("{path} has {a} channels; the stream has {b}").into()),
+        };
+        Ok(Self {
+            samples,
+            pos: 0,
+            sample_rate,
+            channels,
+        })
+    }
+
+    fn frames(&self) -> usize {
+        self.samples.len() / self.channels as usize
+    }
+
+    fn duration_s(&self) -> f64 {
+        self.frames() as f64 / self.sample_rate as f64
+    }
+}
+
+impl AudioSource for FileSource {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn read(&mut self, out: &mut [f32]) -> std::io::Result<()> {
+        let n = out.len().min(self.samples.len().saturating_sub(self.pos));
+        out[..n].copy_from_slice(&self.samples[self.pos..self.pos + n]);
+        out[n..].fill(0.0);
+        self.pos += n;
+        Ok(())
+    }
+}
+
 fn send(args: &[String]) -> Result<()> {
     let target_arg = args.first().filter(|a| !a.starts_with("--")).cloned();
     let pin = match opt(args, "--pin", String::new())?.as_str() {
@@ -170,6 +245,14 @@ fn send(args: &[String]) -> Result<()> {
     if cfg.frame_ms == 0 {
         return Err("--frame-ms must be at least 1".into());
     }
+    let file_source = match source_kind.strip_prefix("file:") {
+        Some(path) => Some(FileSource::open(path, cfg.sample_rate, cfg.channels)?),
+        None if matches!(source_kind.as_str(), "system" | "tone") => None,
+        None => {
+            return Err(format!("unknown --source {source_kind:?} (system|tone|file:WAV)").into())
+        }
+    };
+    let file_frames = file_source.as_ref().map(|f| f.frames());
     let adapt = codec_kind == Codec::Opus && !flag(args, "--no-adapt");
     // Lets about 50 ms of audio wait when the link is congested; older
     // frames are dropped at the sender rather than arriving too late.
@@ -189,20 +272,37 @@ fn send(args: &[String]) -> Result<()> {
 
     // A real capture is paced by the sound card; the test tone by a timer.
     let mut capture: Option<CapturedStream> = None;
-    let mut tone = SineSource::new(cfg.sample_rate, cfg.channels, freq);
+    let mut synthetic: Box<dyn AudioSource> = match file_source {
+        Some(f) => {
+            println!(
+                "sending {} ({:.1} s)",
+                source_kind.trim_start_matches("file:"),
+                f.duration_s()
+            );
+            Box::new(f)
+        }
+        None => Box::new(SineSource::new(cfg.sample_rate, cfg.channels, freq)),
+    };
     match source_kind.as_str() {
         "system" => {
             capture = Some(open_system_capture(capture_config(args)?)?);
             println!("capturing system audio output");
         }
         "tone" => println!("sending a {freq} Hz test tone"),
-        other => return Err(format!("unknown --source {other:?} (system|tone)").into()),
+        _ => {}
     }
 
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
     let mut pcm = vec![0.0f32; frame_len];
     let mut payload = Vec::new();
-    let frames = (seconds * 1000.0 / cfg.frame_ms as f32) as u64;
+    // A file plays once, plus 0.2 s of silence so the receiver plays its
+    // end out before the stream stops; --seconds overrides.
+    let frames = match (&file_frames, seconds) {
+        (Some(n), s) if s <= 0.0 => {
+            (*n as u64 + cfg.sample_rate as u64 / 5).div_ceil(cfg.samples_per_channel() as u64)
+        }
+        _ => (seconds * 1000.0 / cfg.frame_ms as f32) as u64,
+    };
     let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
     let mut dropped = 0u32;
     let mut too_large = 0u32;
@@ -271,7 +371,7 @@ fn send(args: &[String]) -> Result<()> {
                 Some(c) => c.read(&mut pcm)?,
                 None => {
                     ticker.wait();
-                    tone.read(&mut pcm)?;
+                    synthetic.read(&mut pcm)?;
                 }
             }
             codec.encode(&pcm, &mut payload)?;
@@ -437,7 +537,7 @@ fn capture(args: &[String]) -> Result<()> {
     let peak = all.iter().fold(0.0f32, |p, s| p.max(s.abs()));
     let s = stream.stats();
     drop(stream);
-    wav::write_f32(path, config.sample_rate, config.channels, &all)?;
+    echosync_core::wav::write_f32(path, config.sample_rate, config.channels, &all)?;
     println!(
         "wrote {path}: peak={peak:.3} captured={} silence-filled={} dropped={} overrun={} (samples per channel)",
         s.captured, s.silence_filled, s.dropped_for_latency, s.overrun
@@ -811,7 +911,7 @@ fn receive(args: &[String]) -> Result<()> {
     if let Some(path) = wav_path {
         drop(out);
         let samples = std::mem::take(&mut *recording.lock().unwrap());
-        wav::write_f32(&path, cfg.sample_rate, cfg.channels, &samples)?;
+        echosync_core::wav::write_f32(&path, cfg.sample_rate, cfg.channels, &samples)?;
         println!(
             "wrote {} s of output to {path}",
             samples.len() / cfg.channels as usize / cfg.sample_rate as usize
