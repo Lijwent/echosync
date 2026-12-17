@@ -90,8 +90,45 @@ LAN will be the first real check of discovery.
 
 ### A physical phone
 
+**adb under mirrored networking:** `adb start-server` can hang, because adb's
+built-in mDNS discovery chokes on the LAN's mDNS traffic. Start it with mDNS
+off: `ADB_MDNS=0 adb start-server`. Wireless-debugging discovery is lost, but
+`adb connect IP:PORT` and USB still work.
+
+**USB through usbipd-win:** the phone appears in WSL, but `adb devices` shows
+"no permissions" until a udev rule gives the `plugdev` group access (the
+test phone is a moto e22, USB vendor ID `0e8d`):
+
+```bash
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", MODE="0660", GROUP="plugdev"' | sudo tee /etc/udev/rules.d/51-android.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+Then accept the "Allow USB debugging?" prompt on the phone.
+
 Android 11+: Developer options → Wireless debugging, then
 `adb pair IP:PORT` with the pairing code and `adb connect IP:PORT`. This works
 from WSL without anything on the Windows side. USB would need `usbipd-win` on
 Windows. The phone reaches a sender anywhere on the LAN directly; no relay is
 needed.
+
+**First phone checks (2026-12-18, moto e22, Android 12, arm64, Wi‑Fi).** After
+one connection over USB, `adb tcpip 5555` + `adb connect 192.168.1.172:5555`
+moves adb to Wi‑Fi (a large `adb push` over the usbipd passthrough stalled and
+detached the device). The CLI, built with
+`cargo ndk -t arm64-v8a -P 26 build --release -p echosync-cli` and pushed to
+`/data/local/tmp`, runs as a receiver (`--output wav:` for checks; set
+`ECHOSYNC_CONFIG_DIR`, the shell's home is read-only). 15 s test clip:
+
+| Sender → phone | Result |
+|---|---|
+| WSL, Opus | SNR 25 dB, 0 underruns, 2 Opus-artifact flags |
+| WSL, raw | SNR 43–49 dB, 2 underruns |
+| Windows VM, Opus | SNR 25 dB; one 200 ms delay spike → 14 underruns, target to the 200 ms cap |
+| LAN VM, Opus | SNR 25 dB, 1 underrun |
+
+Not yet working from the shell: mDNS in either direction (the phone's Wi‑Fi
+drops incoming multicast unless an app holds a `MulticastLock`; the app will
+use one, or `NsdManager`). The first handshake takes 120–970 ms, likely Wi‑Fi
+power saving waking up, the case the planned `WifiLock` is for. `gethostname`
+returns `localhost` on Android, so the app must pass a name (the device model).
