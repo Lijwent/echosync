@@ -358,7 +358,9 @@ Rules:
   loopback captured and WASAPI playback played with 0 device underruns. (The
   VM has no sound card: its audio device is the Hyper-V Enhanced Session's
   "Remote Audio", which exists only in the logged-in desktop session, so
-  audio fails from an SSH session.)
+  audio fails from an SSH session.) Both VMs run on the same host, so these
+  RTT and jitter figures are best case; real Wi‑Fi and Ethernet numbers are
+  still to be measured (M2's 1-hour Wi‑Fi test).
 - **Firewall:** the receiver needs inbound UDP on its port (47000). Windows
   already allows inbound mDNS (built-in "mDNS (UDP-In)" rule), so discovery
   works without a rule, but QUIC does not. Windows prompts "allow this app"
