@@ -104,5 +104,10 @@ Identity and paired devices are stored in `~/.config/echosync` (Linux) or
 to run a sender and a receiver with separate identities on one machine.
 
 **Firewall:** the receiver listens on UDP 47000 (`--bind`), and discovery uses
-mDNS (UDP 5353). On Windows, allow `echosync.exe` on private networks when asked.
+mDNS (UDP 5353). On Windows, allow `echosync.exe` when asked. The prompt only
+appears in a desktop session (not over SSH) and only for the current network's
+profile: if the network is classed *Public*, either switch it to *Private* or add
+a rule, e.g. in an admin PowerShell:
+`New-NetFirewallRule -DisplayName echosync -Direction Inbound -Protocol UDP -Program "$PWD\echosync.exe" -Action Allow`.
+Without it, senders report "no answer from ...".
 Receivers accept only local-network addresses unless started with `--allow-any-address`.

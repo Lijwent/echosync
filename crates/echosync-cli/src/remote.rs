@@ -83,7 +83,9 @@ pub struct Target {
 
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.name == self.addr.to_string() {
+        // A target given as a bare IP is named after it.
+        let addr = self.addr.to_string();
+        if self.name == addr || self.name.parse() == Ok(self.addr.ip()) {
             write!(f, "{}", self.addr)
         } else {
             write!(f, "{} at {}", self.name, self.addr)
@@ -307,6 +309,16 @@ pub fn connect_to(
                 return Err(
                     format!("{e}: pass --pin, or the link shown by `echosync receive`").into(),
                 )
+            }
+            // No QUIC answer at all: almost always a firewall on the receiver.
+            Err(NetError::Timeout) => {
+                return Err(format!(
+                    "no answer from {target}: check that echosync is running there and that \
+                     its firewall allows incoming UDP on port {} (on Windows, allow \
+                     echosync.exe for the network's profile, Private or Public)",
+                    target.addr.port()
+                )
+                .into())
             }
             Err(e) => return Err(e.into()),
         }

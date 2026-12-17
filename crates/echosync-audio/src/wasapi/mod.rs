@@ -77,7 +77,13 @@ pub(crate) fn open_client(
     let device = match device {
         None => enumerator
             .get_default_device(Direction::Render)
-            .map_err(err("default output device"))?,
+            // Loopback capture also needs an output device to tap.
+            .map_err(|e| {
+                format!(
+                    "no default audio output device (is a sound device enabled? \
+                     `--source tone` / `--output none` work without one): {e}"
+                )
+            })?,
         Some(name) => enumerator
             .get_device_collection(Direction::Render)
             .and_then(|c| c.get_device_with_name(name))
