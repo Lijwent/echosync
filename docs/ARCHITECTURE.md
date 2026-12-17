@@ -308,8 +308,9 @@ Rules:
   - The sender's status line shows the path's congestion state: congestion
     window, lost QUIC packets, congestion events, and `unsent`, the
     datagrams handed to quinn but not sent (still queued or dropped as
-    stale). On a LAN these stay at 0, so a non-zero value in the two-PC
-    Wi‑Fi test means QUIC throttled the stream.
+    stale). On a clear link `lost` and `congestion` stay at 0 and `unsent`
+    at 0 or 1 (the frame just queued), so growing values in the two-PC
+    Wi‑Fi test mean QUIC throttled the stream.
   - Control messages travel on one bidirectional stream.
   - Keep-alive is 1 s and the idle timeout 10 s. An intentional close reaches
     the peer at once, because the client flushes its endpoint on drop.
@@ -371,7 +372,11 @@ Rules:
   Between a Windows 11 VM and an Ubuntu 26.04 VM (Hyper-V, same subnet), in
   both directions: discovery, PIN pairing by name, a 440 Hz tone over Opus
   with 0 concealed frames and 0 loss, an RTT of 0.4–2.6 ms, and a later
-  reconnect without a PIN. Run from the Windows desktop session, WASAPI
+  reconnect without a PIN. Rerun after the send-queue change: Opus and raw
+  f32 to the Windows VM, and Windows loopback capture of a system sound to
+  Ubuntu (peak 0.35 at the receiver), all with 0 concealed frames, 0 device
+  underruns, and the link stats at `lost=0 congestion=0 unsent=1`. Run from
+  the Windows desktop session, WASAPI
   loopback captured and WASAPI playback played with 0 device underruns. (The
   VM has no sound card: its audio device is the Hyper-V Enhanced Session's
   "Remote Audio", which exists only in the logged-in desktop session, so
