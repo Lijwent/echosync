@@ -277,6 +277,7 @@ pub fn connect_to(
     target: &Target,
     our_name: &str,
     pin: Option<String>,
+    send_buffer: usize,
 ) -> Result<Session> {
     let interactive = std::io::stdin().is_terminal();
     let mut opts = ConnectOptions {
@@ -285,6 +286,7 @@ pub fn connect_to(
         expected: target.expected,
         // Per address; a LAN handshake takes milliseconds.
         timeout: Duration::from_secs(4),
+        send_buffer,
     };
     loop {
         match connect_any(id, trust, target, &opts) {

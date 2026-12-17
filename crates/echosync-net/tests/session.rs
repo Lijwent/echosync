@@ -27,6 +27,8 @@ fn opts(pin: Option<&str>) -> ConnectOptions {
         pin: pin.map(str::to_string),
         expected: None,
         timeout: Duration::from_secs(5),
+        // Raw f32, 3 ms frames: the largest stream the CLI sends.
+        send_buffer: echosync_net::audio_send_buffer(3_072_000, Duration::from_millis(3)),
     }
 }
 

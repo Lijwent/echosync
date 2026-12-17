@@ -171,11 +171,19 @@ fn send(args: &[String]) -> Result<()> {
         return Err("--frame-ms must be at least 1".into());
     }
     let adapt = codec_kind == Codec::Opus && !flag(args, "--no-adapt");
+    // Lets about 50 ms of audio wait when the link is congested; older
+    // frames are dropped at the sender rather than arriving too late.
+    let stream_bitrate = match codec_kind {
+        Codec::Opus => settings.bitrate,
+        _ => cfg.sample_rate * cfg.channels as u32 * sample_bytes as u32 * 8,
+    };
+    let send_buffer =
+        echosync_net::audio_send_buffer(stream_bitrate, Duration::from_millis(cfg.frame_ms as u64));
     let name = remote::device_name(args)?;
     let (identity, mut trust) = remote::load_identity()?;
     let mut target = remote::resolve_target(target_arg.as_deref(), &trust)?;
     println!("connecting to {target}...");
-    let mut session = remote::connect_to(&identity, &mut trust, &target, &name, pin)?;
+    let mut session = remote::connect_to(&identity, &mut trust, &target, &name, pin, send_buffer)?;
     // Paired now: reconnects must not try to pair again with the same PIN.
     target.pin = None;
 
@@ -352,9 +360,17 @@ fn send(args: &[String]) -> Result<()> {
                     ),
                     None => " | receiver: no report yet".to_string(),
                 };
+                // Congestion state: shows whether QUIC ever throttles the
+                // stream (unsent = queued but not sent yet, or dropped as stale).
+                let link = session.link_stats();
                 println!(
-                    "sent={seq} rate={kbps:.0}kbps rtt={:.1}ms{capture_info}{receiver_info}",
-                    session.rtt().as_secs_f64() * 1e3
+                    "sent={seq} rate={kbps:.0}kbps rtt={:.1}ms | link: cwnd={}KB lost={} \
+                     congestion={} unsent={}{capture_info}{receiver_info}",
+                    link.rtt.as_secs_f64() * 1e3,
+                    link.cwnd / 1024,
+                    link.lost_packets,
+                    link.congestion_events,
+                    link.datagrams_queued.saturating_sub(link.datagrams_sent),
                 );
                 last_report = Instant::now();
             }
@@ -382,7 +398,7 @@ fn send(args: &[String]) -> Result<()> {
                 }
             }
             println!("reconnecting to {target}...");
-            match remote::connect_to(&identity, &mut trust, &target, &name, None) {
+            match remote::connect_to(&identity, &mut trust, &target, &name, None, send_buffer) {
                 Ok(s) => {
                     // Restart the tone clock, or it would burst out every frame
                     // it "missed" while disconnected.

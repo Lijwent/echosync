@@ -290,9 +290,26 @@ Rules:
     `initial_mtu` is 1280, which carries a 3 ms raw f32 frame (1168 B) from the
     first packet; MTU discovery raises it on Ethernet. The sender refuses a
     `--frame-ms` that does not fit, and says which one would.
-  - Datagrams are congestion-controlled. The send queue is capped at 32 KB
-    (about 80 ms of raw audio), and quinn drops the oldest datagrams past it,
-    so a congested link loses stale audio instead of building latency.
+  - Datagrams are congestion-controlled. When the congestion controller holds
+    them back, they wait in quinn's send queue, and past its size quinn drops
+    the oldest, so a congested link loses stale audio at the sender instead
+    of delivering it after the receiver's jitter buffer has given up on it
+    (200 ms). The sender sizes that queue from its stream when it connects
+    (`audio_send_buffer`): about 50 ms of packets, headers included, but at
+    least one largest datagram (1484 B, as quinn counts it), since quinn
+    refuses a datagram larger than the queue. That gives about 50 ms for raw
+    f32 and 16-bit PCM, 52 ms for Opus at 192 kbps with 10 ms frames, and up
+    to about 140 ms for Opus at 64 kbps with 20 ms frames, where the floor
+    dominates. quinn fixes the size for the connection, so after rate
+    adaptation lowers the Opus bitrate the same bytes hold proportionally
+    more time (at most about 120 ms at 64 kbps with 10 ms frames). Receivers,
+    which send no audio, keep 32 KB. (Before this, every stream used 32 KB:
+    80 ms of raw audio but about 1.3 s of Opus.)
+  - The sender's status line shows the path's congestion state: congestion
+    window, lost QUIC packets, congestion events, and `unsent`, the
+    datagrams handed to quinn but not sent (still queued or dropped as
+    stale). On a LAN these stay at 0, so a non-zero value in the two-PC
+    Wi‑Fi test means QUIC throttled the stream.
   - Control messages travel on one bidirectional stream.
   - Keep-alive is 1 s and the idle timeout 10 s. An intentional close reaches
     the peer at once, because the client flushes its endpoint on drop.

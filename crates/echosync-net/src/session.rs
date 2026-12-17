@@ -8,6 +8,7 @@ use crate::{
 use bytes::Bytes;
 use echosync_proto::{encode_control, Control, ControlDecoder, RejectReason, CONTROL_VERSION};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -99,6 +100,7 @@ pub struct Session {
     control_tx: tokio_mpsc::UnboundedSender<Control>,
     control_rx: std_mpsc::Receiver<Control>,
     audio_rx: std_mpsc::Receiver<Bytes>,
+    datagrams_queued: AtomicU64,
 }
 
 impl Session {
@@ -161,6 +163,7 @@ impl Session {
             control_tx,
             control_rx,
             audio_rx,
+            datagrams_queued: AtomicU64::new(0),
         }
     }
 
@@ -173,7 +176,10 @@ impl Session {
     pub fn send_audio(&self, packet: &[u8]) -> Result<(), DatagramError> {
         use quinn::SendDatagramError as E;
         match self.conn.send_datagram(Bytes::copy_from_slice(packet)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.datagrams_queued.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(E::TooLarge) => Err(DatagramError::TooLarge(
                 self.conn.max_datagram_size().unwrap_or(0),
             )),
@@ -203,6 +209,18 @@ impl Session {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    pub fn link_stats(&self) -> LinkStats {
+        let s = self.conn.stats();
+        LinkStats {
+            rtt: s.path.rtt,
+            cwnd: s.path.cwnd,
+            congestion_events: s.path.congestion_events,
+            lost_packets: s.path.lost_packets,
+            datagrams_queued: self.datagrams_queued.load(Ordering::Relaxed),
+            datagrams_sent: s.frame_tx.datagram,
+        }
     }
 
     /// `Some(reason)` once the connection has ended.
@@ -248,6 +266,51 @@ pub struct ConnectOptions {
     /// The receiver's fingerprint when known out of band (QR code / link).
     pub expected: Option<Fingerprint>,
     pub timeout: Duration,
+    /// Bytes of audio datagrams that may wait to be sent before quinn drops
+    /// the oldest; see [`audio_send_buffer`].
+    pub send_buffer: usize,
+}
+
+/// How long audio may wait in the sender's queue before it counts as stale.
+pub const SEND_QUEUE_TARGET: Duration = Duration::from_millis(50);
+
+/// Per queued datagram, quinn counts its payload plus this much bookkeeping
+/// (`size_of::<Datagram>()`, a `Bytes`) against the send buffer.
+const DATAGRAM_ACCOUNTING: usize = 32;
+
+/// Send buffer that holds about [`SEND_QUEUE_TARGET`] of a stream of
+/// `frame`-long packets totalling `bitrate` bits/s (codec payload; the audio
+/// header is added here).
+///
+/// When the congestion controller holds packets back, quinn drops the oldest
+/// once the queue is full, so audio arrives at most this late instead of
+/// after the receiver's jitter buffer has given up on it. The floor is one
+/// largest possible datagram, which quinn would otherwise refuse as too large;
+/// it dominates for low-bitrate Opus (about 50 ms at 192 kbps / 10 ms frames,
+/// up to about 150 ms at 64 kbps / 20 ms).
+pub fn audio_send_buffer(bitrate: u32, frame: Duration) -> usize {
+    let frame_s = frame.as_secs_f64().max(1e-3);
+    let packet = (bitrate as f64 / 8.0 * frame_s).ceil() as usize
+        + echosync_proto::AUDIO_HEADER_LEN
+        + DATAGRAM_ACCOUNTING;
+    let packets = (SEND_QUEUE_TARGET.as_secs_f64() / frame_s).ceil() as usize;
+    (packets * packet).max(tls::MAX_UDP_PAYLOAD + DATAGRAM_ACCOUNTING)
+}
+
+/// Congestion state of a connection's path, for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkStats {
+    pub rtt: Duration,
+    /// Congestion window, in bytes.
+    pub cwnd: u64,
+    /// Times the congestion controller backed off.
+    pub congestion_events: u64,
+    /// QUIC packets declared lost since the connection started.
+    pub lost_packets: u64,
+    /// Audio datagrams handed to quinn, and datagram frames it actually sent.
+    /// The gap (beyond the few that are queued) is what the send queue dropped.
+    pub datagrams_queued: u64,
+    pub datagrams_sent: u64,
 }
 
 /// Connects to a receiver: TLS, then pairing (with a PIN) or the pinned
@@ -278,7 +341,7 @@ async fn connect_inner(
         "[::]:0".parse().unwrap()
     };
     let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(tls::client_config(identity)?);
+    endpoint.set_default_client_config(tls::client_config(identity, opts.send_buffer)?);
     let conn = endpoint
         .connect(addr, "echosync")
         .map_err(conn_err)?
@@ -628,4 +691,43 @@ async fn accept_inner(
         newly_paired,
     };
     Ok(Session::start(conn, None, peer, send, recv, dec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milliseconds of `bitrate`/`frame_ms` audio that fit in the buffer.
+    fn queued_ms(bitrate: u32, frame_ms: u64) -> f64 {
+        let frame = Duration::from_millis(frame_ms);
+        let buf = audio_send_buffer(bitrate, frame);
+        let packet = bitrate as f64 / 8.0 * frame.as_secs_f64()
+            + (echosync_proto::AUDIO_HEADER_LEN + DATAGRAM_ACCOUNTING) as f64;
+        buf as f64 / packet * frame_ms as f64
+    }
+
+    #[test]
+    fn send_buffer_holds_about_50_ms_of_any_stream() {
+        // Raw f32 (3 ms) and 16-bit PCM (5 ms): sized by the target.
+        for (bitrate, frame_ms) in [(3_072_000, 3), (1_536_000, 5)] {
+            let ms = queued_ms(bitrate, frame_ms);
+            assert!((50.0..=60.0).contains(&ms), "{bitrate} bps: {ms:.0} ms");
+        }
+        // Opus: the one-datagram floor dominates, but stays well under the
+        // receiver's 200 ms late limit (before: 32 KB, about 1.3 s at 192 kbps).
+        for (bitrate, frame_ms) in [(192_000, 10), (128_000, 10), (64_000, 20)] {
+            let ms = queued_ms(bitrate, frame_ms);
+            assert!((50.0..=150.0).contains(&ms), "{bitrate} bps: {ms:.0} ms");
+        }
+    }
+
+    #[test]
+    fn send_buffer_always_fits_the_largest_datagram() {
+        for bitrate in [0, 6_000, 64_000, 192_000] {
+            assert!(
+                audio_send_buffer(bitrate, Duration::from_millis(20))
+                    >= tls::MAX_UDP_PAYLOAD + DATAGRAM_ACCOUNTING
+            );
+        }
+    }
 }

@@ -135,7 +135,14 @@ fn cert_and_key(id: &Identity) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'
     )
 }
 
-fn transport() -> Arc<quinn::TransportConfig> {
+/// quinn's default ceiling for MTU discovery, as a UDP payload: no QUIC
+/// datagram can be larger.
+pub(crate) const MAX_UDP_PAYLOAD: usize = 1452;
+
+/// Datagram send buffer of a receiver, which sends no audio.
+pub(crate) const RECEIVER_SEND_BUFFER: usize = 32 * 1024;
+
+fn transport(datagram_send_buffer: usize) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(
         Duration::from_secs(10)
@@ -147,15 +154,19 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // from the first packet; MTU discovery raises it further on Ethernet.
     t.initial_mtu(1280);
     t.datagram_receive_buffer_size(Some(1 << 20));
-    // Audio that cannot leave within ~80 ms (raw f32 rate) is stale: quinn
-    // drops the oldest datagrams beyond this instead of queueing latency.
-    t.datagram_send_buffer_size(32 * 1024);
+    // Audio that cannot leave soon is stale: past this size quinn drops the
+    // oldest queued datagrams instead of queueing latency. Senders size it
+    // from their bitrate (see `audio_send_buffer`).
+    t.datagram_send_buffer_size(datagram_send_buffer);
     t.max_concurrent_uni_streams(0u8.into());
     t.max_concurrent_bidi_streams(1u8.into());
     Arc::new(t)
 }
 
-pub(crate) fn client_config(id: &Identity) -> Result<quinn::ClientConfig, NetError> {
+pub(crate) fn client_config(
+    id: &Identity,
+    datagram_send_buffer: usize,
+) -> Result<quinn::ClientConfig, NetError> {
     let (certs, key) = cert_and_key(id);
     let provider = provider();
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -168,7 +179,7 @@ pub(crate) fn client_config(id: &Identity) -> Result<quinn::ClientConfig, NetErr
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut cfg =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(tls_err)?));
-    cfg.transport_config(transport());
+    cfg.transport_config(transport(datagram_send_buffer));
     Ok(cfg)
 }
 
@@ -185,7 +196,7 @@ pub(crate) fn server_config(id: &Identity) -> Result<quinn::ServerConfig, NetErr
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(tls).map_err(tls_err)?,
     ));
-    cfg.transport_config(transport());
+    cfg.transport_config(transport(RECEIVER_SEND_BUFFER));
     Ok(cfg)
 }
 

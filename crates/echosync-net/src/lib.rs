@@ -20,8 +20,8 @@ pub use discovery::{advertise, browse, Advertisement, Discovered, SERVICE_TYPE};
 pub use identity::{Fingerprint, Identity};
 pub use pairing::{normalize_pin, random_pin, PIN_DIGITS};
 pub use session::{
-    connect, listen, ConnectOptions, DatagramError, ListenOptions, Listener, ListenerEvent,
-    PeerInfo, Session, MAX_PIN_FAILURES,
+    audio_send_buffer, connect, listen, ConnectOptions, DatagramError, LinkStats, ListenOptions,
+    Listener, ListenerEvent, PeerInfo, Session, MAX_PIN_FAILURES, SEND_QUEUE_TARGET,
 };
 pub use trust::{PeerRole, TrustStore, TrustedPeer};
 
