@@ -80,7 +80,8 @@ pub(crate) fn open_client(
             // Loopback capture also needs an output device to tap.
             .map_err(|e| {
                 format!(
-                    "no default audio output device (is a sound device enabled? \
+                    "no default audio output device (is a sound device enabled, and is this \
+                     running in the desktop session rather than over SSH? \
                      `--source tone` / `--output none` work without one): {e}"
                 )
             })?,
