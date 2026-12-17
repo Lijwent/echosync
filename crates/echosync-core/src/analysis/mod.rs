@@ -365,23 +365,48 @@ pub fn compare(reference: &Wav, out: &Wav) -> Result<Comparison, String> {
     let block_db =
         |p: usize| db(rm[p..p + block].iter().map(|v| v * v).sum::<f64>() / block as f64);
 
-    // 1. Anchor: the loudest block, searched over the whole output.
+    // 1. Anchor: the loudest block of each eighth of the reference, each
+    // searched over the whole output; the offset most of them agree on wins.
+    // One block alone can match a similar passage elsewhere (repeated
+    // drums, a few notes) when its own stretch of the output is damaged.
     let step = sr / 2;
     let mut starts: Vec<usize> = (0..=rm.len() - block).step_by(step).collect();
     if starts.last() != Some(&(rm.len() - block)) {
         starts.push(rm.len() - block);
     }
-    let anchor = *starts
+    let sections = 8.min(starts.len());
+    let mut votes: Vec<(f64, f64)> = Vec::new(); // (offset, score)
+    for chunk in starts.chunks(starts.len().div_ceil(sections)) {
+        let p = *chunk
+            .iter()
+            .max_by(|&&a, &&b| block_db(a).total_cmp(&block_db(b)))
+            .unwrap();
+        if block_db(p) < SILENT_DB + 5.0 {
+            continue;
+        }
+        if let Some((q, score)) = best_match(&rm[p..p + block], &om) {
+            votes.push((q - p as f64, score));
+        }
+    }
+    let agree = 0.002 * sr as f64;
+    let (mut offset, score) = votes
         .iter()
-        .max_by(|&&a, &&b| block_db(a).total_cmp(&block_db(b)))
-        .unwrap();
-    let (q, score) = best_match(&rm[anchor..anchor + block], &om).ok_or("output too short")?;
+        .map(|&(o, s)| {
+            let support: f64 = votes
+                .iter()
+                .filter(|v| (v.0 - o).abs() < agree)
+                .map(|v| v.1)
+                .sum();
+            (o, s, support)
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2).then(a.1.total_cmp(&b.1)))
+        .map(|(o, s, _)| (o, s))
+        .ok_or("the reference is silent")?;
     if score < 0.5 {
         return Err(format!(
             "could not line the files up (best correlation {score:.2}): is this the right reference?"
         ));
     }
-    let mut offset = q - anchor as f64;
 
     // 2. Track the offset on short blocks (drift barely smears them), each
     // searched near the previous offset.
@@ -408,7 +433,18 @@ pub fn compare(reference: &Wav, out: &Wav) -> Result<Comparison, String> {
             .flatten()
             .filter(|m| m.1 >= 0.5)
             .map(|(k, s)| (lo_c as f64 + k, s));
-        let found = local.or_else(|| best_match(blk, &om).filter(|m| m.1 >= 0.5));
+        // Far from the previous offset (a large timing jump) only on a strong
+        // match of a 1 s block around this one: 0.2 s of a damaged stretch
+        // can match a similar passage elsewhere (same notes, same drums).
+        let found = local.or_else(|| {
+            let lo = (p + block / 2)
+                .saturating_sub(sr / 2)
+                .min(rm.len() - sr.min(rm.len()));
+            let long = &rm[lo..(lo + sr).min(rm.len())];
+            best_match(long, &om)
+                .filter(|m| m.1 >= 0.8)
+                .map(|(k, sc)| (k + (p - lo) as f64, sc)) // lo ≤ p
+        });
         if let Some((pos, s)) = found {
             offset = pos - p as f64;
             // When the offset drifts within the block, the match follows

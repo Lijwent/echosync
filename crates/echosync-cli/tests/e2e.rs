@@ -100,7 +100,10 @@ fn run(recv_args: &[&str], send_args: &[&str]) -> Run {
 #[test]
 fn raw_is_bit_exact_without_drift_correction() {
     let r = run(&["--no-drift"], &["--raw"]);
-    let e = r.cmp.exact.expect("whole-sample alignment");
+    let e = r
+        .cmp
+        .exact
+        .unwrap_or_else(|| panic!("no whole-sample alignment: {:#?}", r.cmp));
     // Loopback can still deliver a packet late under load: each such event
     // is one concealed 3 ms frame, and must show up as a glitch.
     assert!(r.cmp.glitches.len() <= 1, "{:#?}", r.cmp);

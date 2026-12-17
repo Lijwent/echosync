@@ -32,15 +32,17 @@ fn print_glitches(glitches: &[Glitch]) {
     }
 }
 
-/// `echosync compare REF.wav OUT.wav` or `echosync compare --tone HZ OUT.wav`.
+/// `echosync compare REF.wav OUT.wav` or `echosync compare --tone HZ OUT.wav`;
+/// `--verbose` lists the alignment points.
 /// Exits with an error when `--max-glitches N` is exceeded.
 pub fn run(args: &[String]) -> Result<()> {
     let files: Vec<&String> = {
         let mut v = Vec::new();
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            if a.starts_with("--") {
-                it.next(); // every option takes a value
+            if a == "--verbose" {
+            } else if a.starts_with("--") {
+                it.next(); // the other options take a value
             } else {
                 v.push(a);
             }
@@ -83,6 +85,17 @@ pub fn run(args: &[String]) -> Result<()> {
             c.compared_s,
             c.alignment.len()
         );
+        if crate::flag(args, "--verbose") {
+            println!("alignment (reference time: output offset, correlation):");
+            for a in &c.alignment {
+                println!(
+                    "  {:7.2} s: {:9.3} ms  {:.2}",
+                    a.time_s,
+                    a.offset_s * 1e3,
+                    a.score
+                );
+            }
+        }
         if c.missing_start_s > 0.0 || c.missing_end_s > 0.0 {
             println!(
                 "not covered by the output: {:.2} s at the start, {:.2} s at the end",

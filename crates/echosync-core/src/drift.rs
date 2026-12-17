@@ -197,6 +197,15 @@ impl DriftController {
         (1.0 - self.ratio) * 1e6
     }
 
+    /// Audio was added to the buffer outside the stream (a concealed frame
+    /// inserted to stretch it): the smoothed level jumps with it instead of
+    /// catching up over a second.
+    pub fn add_level(&mut self, added: Duration) {
+        if let Some(l) = &mut self.level {
+            *l += added.as_secs_f64();
+        }
+    }
+
     /// Smoothed buffer level.
     pub fn level(&self) -> Duration {
         Duration::from_secs_f64(self.level.unwrap_or(0.0).max(0.0))

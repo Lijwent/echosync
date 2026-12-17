@@ -51,6 +51,8 @@ pub struct JitterBuffer {
     playing: bool,
     /// Consecutive [`Playout::Underrun`] frames.
     starved: usize,
+    /// See [`Self::set_hold_on_underrun`].
+    hold_on_underrun: bool,
     stats: JitterStats,
 }
 
@@ -65,6 +67,7 @@ impl JitterBuffer {
             next_seq: None,
             playing: false,
             starved: 0,
+            hold_on_underrun: false,
             stats: JitterStats::default(),
         }
     }
@@ -74,6 +77,18 @@ impl JitterBuffer {
     pub fn set_target(&mut self, target_frames: usize) {
         self.target_frames = target_frames.max(1);
         self.max_frames = self.target_frames * 4 + 8;
+    }
+
+    /// What an underrun does to the timeline. Normally it moves on: the
+    /// missing frame is concealed and, if it arrives later, dropped as late,
+    /// so a stall costs no latency. With `hold`, the frame is still awaited:
+    /// the concealed frame adds one frame of buffering, and the packet plays
+    /// when it arrives. Callers hold while the buffer is short of a target
+    /// that rose after playout started (jitter measured in the first moments,
+    /// a delay spike): drift correction alone would take tens of seconds to
+    /// add that much, with an underrun at every burst meanwhile.
+    pub fn set_hold_on_underrun(&mut self, hold: bool) {
+        self.hold_on_underrun = hold;
     }
 
     pub fn target(&self) -> usize {
@@ -141,7 +156,9 @@ impl JitterBuffer {
             if self.starved < self.max_starved() {
                 self.starved += 1;
                 self.stats.underruns += 1;
-                self.next_seq = Some(next.wrapping_add(1));
+                if !self.hold_on_underrun {
+                    self.next_seq = Some(next.wrapping_add(1));
+                }
                 return Playout::Underrun { sequence: next };
             }
             self.playing = false;
@@ -170,6 +187,27 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_on_underrun_keeps_the_late_frame() {
+        for hold in [false, true] {
+            let mut jb = JitterBuffer::new(1);
+            jb.set_hold_on_underrun(hold);
+            jb.push(0, vec![0]);
+            assert!(matches!(jb.pop(), Playout::Frame { sequence: 0, .. }));
+            assert!(matches!(jb.pop(), Playout::Underrun { sequence: 1 }));
+            jb.push(1, vec![1]); // arrives late
+            jb.push(2, vec![2]);
+            if hold {
+                // Played after all: the underrun added a frame of latency.
+                assert!(matches!(jb.pop(), Playout::Frame { sequence: 1, .. }));
+                assert_eq!(jb.stats().late, 0);
+            } else {
+                assert!(matches!(jb.pop(), Playout::Frame { sequence: 2, .. }));
+                assert_eq!(jb.stats().late, 1);
+            }
+        }
+    }
 
     fn seqs(jb: &mut JitterBuffer, n: usize) -> Vec<Playout> {
         (0..n).map(|_| jb.pop()).collect()

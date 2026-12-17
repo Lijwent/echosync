@@ -69,7 +69,7 @@ fn main() -> ExitCode {
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
-                 echosync compare REF.wav OUT.wav [--max-glitches N]\n  \
+                 echosync compare REF.wav OUT.wav [--max-glitches N] [--verbose]\n  \
                  echosync compare --tone HZ OUT.wav [--max-glitches N]\n  \
                  echosync testsignal OUT.wav [--seconds N]"
             );
@@ -561,6 +561,10 @@ struct Stream {
     playing: bool,
     started: Instant,
     last_arrival: Instant,
+    /// Concealed frames inserted to raise the buffer to a higher target.
+    stretched: u64,
+    last_stretch: Instant,
+    last_underrun: Option<Instant>,
 }
 
 impl Stream {
@@ -581,6 +585,9 @@ impl Stream {
             playing: false,
             started: Instant::now(),
             last_arrival: Instant::now(),
+            stretched: 0,
+            last_stretch: Instant::now(),
+            last_underrun: None,
         })
     }
 
@@ -833,9 +840,20 @@ fn receive(args: &[String]) -> Result<()> {
         let now = Instant::now();
         let level =
             frame_duration(&cfg, stream.frame_len) * stream.jitter.depth() as u32 + out.queued();
-        if drift_enabled && stream.playing {
+        // Tracked with --no-drift too (its ratio is then unused): the
+        // smoothed level decides how underruns are handled below.
+        if stream.playing {
             stream.drift.update(level, now - last_tick);
         }
+        // Short of target by more than half a frame (the jitter target rose
+        // after playout started): an underrun waits for the late frame instead
+        // of dropping it, and the stream is stretched below. Each adds a frame
+        // of buffering, leaving the level within half a frame of target; drift
+        // correction alone adds 2 ms per second at most.
+        let frame = frame_duration(&cfg, stream.frame_len);
+        let is_short = |d: &DriftController| d.level() + frame / 2 < d.target();
+        let mut short = is_short(&stream.drift);
+        stream.jitter.set_hold_on_underrun(short);
         let queued_now = out.queued();
         if queued_now + Duration::from_micros(500) < queue_after_pull {
             let drop = (queue_after_pull - queued_now).as_secs_f64();
@@ -848,6 +866,35 @@ fn receive(args: &[String]) -> Result<()> {
         // buffer each time the device has drained one from its queue.
         while out.queued() < queue_target {
             pcm.clear();
+            // Short of target and running dry because of it: stretch the
+            // stream with a concealed frame, at most one per STRETCH_INTERVAL
+            // so each is a brief, isolated patch. A jitter target that rose
+            // by 50 ms is reached in a quarter second, where drift correction
+            // alone would play slow for 25 s.
+            if short
+                && stream
+                    .last_underrun
+                    .is_some_and(|t| t.elapsed() < STRETCH_AFTER_UNDERRUN)
+                && stream.playing
+                && stream.jitter.depth() > 0
+                && stream.last_stretch.elapsed() >= STRETCH_INTERVAL
+            {
+                stream.codec.conceal(stream.frame_len, &mut pcm)?;
+                stream.drift.add_level(frame);
+                stream.stretched += 1;
+                stream.last_stretch = Instant::now();
+                short = is_short(&stream.drift);
+                write_frame(
+                    &pcm,
+                    &mut resampler,
+                    &mut resampled,
+                    &mut out,
+                    &stream.drift,
+                    drift_enabled,
+                    &mut peak,
+                )?;
+                continue;
+            }
             let kind = next_frame(
                 &mut stream.jitter,
                 stream.codec.as_mut(),
@@ -904,15 +951,17 @@ fn receive(args: &[String]) -> Result<()> {
                 // Ran dry: the frame was concealed; stop the drift
                 // controller from draining harder.
                 stream.drift.on_underrun();
+                stream.last_underrun = Some(Instant::now());
             }
-            peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
-            if drift_enabled {
-                resampled.clear();
-                resampler.process(&pcm, stream.drift.ratio(), &mut resampled);
-                out.write(&resampled)?;
-            } else {
-                out.write(&pcm)?;
-            }
+            write_frame(
+                &pcm,
+                &mut resampler,
+                &mut resampled,
+                &mut out,
+                &stream.drift,
+                drift_enabled,
+                &mut peak,
+            )?;
         }
 
         queue_after_pull = out.queued();
@@ -922,7 +971,7 @@ fn receive(args: &[String]) -> Result<()> {
                 let s = stream.jitter.stats();
                 let o = out.stats();
                 println!(
-                    "rx={} ({:.0}kbps) played={} concealed={} underrun={} rebuffer={} late={} dup={} \
+                    "rx={} ({:.0}kbps) played={} concealed={} underrun={} stretched={} rebuffer={} late={} dup={} \
                      resets={} depth={} \
                      bad={} | out: queued={}ms device-underrun={}ms peak={:.2} \
                      | buffer: target={}ms level={}ms jitter={:.1}ms spike={:.0}ms drift={:+.0}ppm \
@@ -932,6 +981,7 @@ fn receive(args: &[String]) -> Result<()> {
                     s.played,
                     s.missing,
                     s.underruns,
+                    stream.stretched,
                     s.rebuffers,
                     s.late,
                     s.duplicate,
@@ -945,7 +995,7 @@ fn receive(args: &[String]) -> Result<()> {
                     level.saturating_sub(queue_target).as_millis(),
                     stream.estimator.jitter().as_secs_f64() * 1e3,
                     stream.estimator.delay_peak().as_secs_f64() * 1e3,
-                    stream.drift.ppm(),
+                    if drift_enabled { stream.drift.ppm() } else { 0.0 },
                     sess.rtt().as_secs_f64() * 1e3
                 );
                 sess.send_control(Control::Report(ReceiverReport {
@@ -960,7 +1010,11 @@ fn receive(args: &[String]) -> Result<()> {
                         .saturating_sub(queue_target)
                         .as_millis()
                         .min(u16::MAX as u128) as u16,
-                    drift_ppm: stream.drift.ppm().round() as i32,
+                    drift_ppm: if drift_enabled {
+                        stream.drift.ppm().round() as i32
+                    } else {
+                        0
+                    },
                 }));
             }
             peak = 0.0;
@@ -993,6 +1047,33 @@ enum Next {
 }
 
 /// Produces the next frame of playout into `pcm`.
+/// Shortest gap between two frames inserted to stretch the buffer.
+const STRETCH_INTERVAL: Duration = Duration::from_millis(50);
+/// Stretching only follows an underrun: a target that rose with no audio
+/// running out is left to drift correction, which is inaudible.
+const STRETCH_AFTER_UNDERRUN: Duration = Duration::from_secs(2);
+
+/// Writes one decoded frame to the output, resampled for drift if enabled.
+fn write_frame(
+    pcm: &[f32],
+    resampler: &mut Resampler,
+    resampled: &mut Vec<f32>,
+    out: &mut PlaybackStream,
+    drift: &DriftController,
+    drift_enabled: bool,
+    peak: &mut f32,
+) -> Result<()> {
+    *peak = pcm.iter().fold(*peak, |p, s| p.max(s.abs()));
+    if drift_enabled {
+        resampled.clear();
+        resampler.process(pcm, drift.ratio(), resampled);
+        out.write(resampled)?;
+    } else {
+        out.write(pcm)?;
+    }
+    Ok(())
+}
+
 fn next_frame(
     jitter: &mut JitterBuffer,
     codec: &mut dyn AudioCodec,
