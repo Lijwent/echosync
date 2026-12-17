@@ -4,6 +4,7 @@ members = [
     "crates/echosync-proto",
     "crates/echosync-core",
     "crates/echosync-audio",
+    "crates/echosync-net",
     "crates/echosync-cli",
 ]
 
@@ -17,3 +18,4 @@ rust-version = "1.82"
 echosync-proto = { path = "crates/echosync-proto" }
 echosync-core = { path = "crates/echosync-core" }
 echosync-audio = { path = "crates/echosync-audio" }
+echosync-net = { path = "crates/echosync-net" }

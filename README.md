@@ -10,14 +10,15 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M1 feature-complete (Windows side not yet run on real hardware)
+## Status: M3 in progress (secure transport, discovery and pairing work; Windows side not yet run on real hardware)
 
 | Crate | Role |
 |---|---|
-| `echosync-proto` | Wire format: 16-byte audio header, stream config |
+| `echosync-proto` | Wire format: 16-byte audio header, control messages |
 | `echosync-core` | `AudioSource`/`AudioSink`/`AudioCodec` traits, PCM codec with pitch-based concealment, jitter buffer, drift control, rate adaptation |
 | `echosync-audio` | Capture of the system output (**WASAPI loopback** / **PipeWire sink monitor**) and playback (**WASAPI** / **PipeWire**) |
-| `echosync-cli` | `echosync send` / `receive` / `capture` |
+| `echosync-net` | QUIC transport (audio datagrams + control stream), device identity, PIN pairing, mDNS discovery |
+| `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `capture` |
 
 M1 checklist:
 - [x] WASAPI loopback capture (compiles; not yet run on Windows hardware)
@@ -26,6 +27,13 @@ M1 checklist:
 - [x] Playback on the receiver: WASAPI (compiles; not yet run on Windows) and PipeWire (tested), paced by the device clock
 - [x] Raw mode (`--raw`, bit-exact f32) and 16-bit PCM (`--codec pcm`), sized to avoid IP fragmentation
 - [x] Opus codec (libopus 1.6, 192 kbps default, ~50 dB SNR on a test tone; loss hidden by Opus concealment)
+
+M3 checklist:
+- [x] QUIC transport (`quinn`, TLS 1.3): audio in unreliable datagrams, control messages on a reliable stream
+- [x] Per-device certificate; 6-digit PIN pairing (SPAKE2, bound to both certificates), then pinned fingerprints
+- [x] mDNS discovery: `echosync send` with no address finds the receiver
+- [x] Automatic reconnection when the receiver restarts or the network drops
+- [ ] Validation between two real PCs (Windows ↔ Linux)
 
 ## Building
 
@@ -49,32 +57,52 @@ sudo dnf install cmake pkgconf clang-devel pipewire-devel                       
 ```sh
 cargo test
 
-# Receiver: plays on the default output (--output none: discard, for headless tests)
-cargo run -p echosync-cli -- receive --bind 0.0.0.0:47000
+# Receiver: plays on the default output (--output none: discard, for headless tests).
+# It is discoverable on the LAN and, until a sender is paired (or with --pair),
+# shows a 6-digit PIN, a QR code and an echosync:// link.
+cargo run -p echosync-cli -- receive
+cargo run -p echosync-cli -- receive --name "Living room" --pair
 cargo run -p echosync-cli -- receive --buffer-ms 60 --queue-ms 20 --device "Headphones"
 # Jitter buffer adapts to the network by default (--min/--max-buffer-ms); clock drift is
 # corrected by tiny resampling. --no-drift keeps --raw streams bit-exact.
 cargo run -p echosync-cli -- receive --no-drift
 
-# Sender: stream what this machine is playing
-cargo run -p echosync-cli -- send 192.168.1.20:47000
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
+# Sender: stream what this machine is playing. With no address it finds the
+# receiver on the network; the first time, it asks for the receiver's PIN.
+cargo run -p echosync-cli -- send
+cargo run -p echosync-cli -- send "Living room"                  # by name, when there are several
+cargo run -p echosync-cli -- send 192.168.1.20 --pin 123456      # by address (discovery blocked)
+cargo run -p echosync-cli -- send 'echosync://192.168.1.20:47000?fp=…&pin=…'   # the receiver's link
+cargo run -p echosync-cli -- send --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
+cargo run -p echosync-cli -- send --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
+
+# Receivers on the network, and this device's paired devices
+cargo run -p echosync-cli -- discover
+cargo run -p echosync-cli -- devices
+cargo run -p echosync-cli -- devices --forget "Living room"
 
 # Codec: Opus by default (--bitrate in kbps)
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --bitrate 256
+cargo run -p echosync-cli -- send --bitrate 256
 # Raw mode: no encoding, the captured 32-bit float samples bit for bit (~3.1 Mbps)
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --raw
+cargo run -p echosync-cli -- send --raw
 # 16-bit PCM: no encoding, ~1.5 Mbps
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --codec pcm
+cargo run -p echosync-cli -- send --codec pcm
 
 # The receiver reports loss/jitter back each second; with Opus the sender adapts
 # bitrate (down to --min-bitrate) and expected loss. --no-adapt keeps them fixed.
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --min-bitrate 96
+cargo run -p echosync-cli -- send --min-bitrate 96
 
 # Test tone instead of system audio, with 5% simulated loss
-cargo run -p echosync-cli -- send 192.168.1.20:47000 --source tone --seconds 10 --loss 0.05 --expected-loss 5
+cargo run -p echosync-cli -- send --source tone --seconds 10 --loss 0.05 --expected-loss 5
 
 # Check capture locally: record 5 s of system output to a WAV file
 cargo run -p echosync-cli -- capture out.wav --seconds 5
 ```
+
+Identity and paired devices are stored in `~/.config/echosync` (Linux) or
+`%APPDATA%\echosync` (Windows); `ECHOSYNC_CONFIG_DIR` overrides it, for example
+to run a sender and a receiver with separate identities on one machine.
+
+**Firewall:** the receiver listens on UDP 47000 (`--bind`), and discovery uses
+mDNS (UDP 5353). On Windows, allow `echosync.exe` on private networks when asked.
+Receivers accept only local-network addresses unless started with `--allow-any-address`.

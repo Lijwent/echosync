@@ -1,18 +1,25 @@
 //! `echosync` command-line tool.
 //!
-//! M1 (in progress): `send` streams the system audio output (WASAPI loopback
-//! on Windows, PipeWire monitor on Linux) or a test tone over plain UDP;
-//! `receive` plays it on the default output (WASAPI / PipeWire).
+//! `send` streams the system audio output (WASAPI loopback on Windows,
+//! PipeWire monitor on Linux) or a test tone; `receive` plays it on the
+//! default output (WASAPI / PipeWire). They talk over QUIC: audio in
+//! datagrams, control on a stream, encrypted and authenticated with pinned
+//! certificates after PIN pairing (M3). Receivers are found with mDNS.
 //!
-//!   echosync receive [--bind 0.0.0.0:47000] [--buffer-ms auto|N] [--queue-ms 20]
+//!   echosync receive [--bind 0.0.0.0:47000] [--name NAME] [--pair] [--no-mdns]
+//!                    [--allow-any-address] [--buffer-ms auto|N] [--queue-ms 20]
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
 //!                    [--output system|none] [--device NAME] [--seconds N]
-//!   echosync send <host:port> [--source system|tone] [--device NAME]
+//!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
+//!                 [--source system|tone] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0]
+//!   echosync discover [--seconds 3]
+//!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 
+mod remote;
 mod wav;
 
 use echosync_audio::{
@@ -23,30 +30,35 @@ use echosync_core::{
     new_codec, AudioCodec, AudioSink, AudioSource, DriftController, EncoderSettings, JitterBuffer,
     JitterEstimator, Playout, RateAdapter, Resampler, SineSource,
 };
-use echosync_proto::{
-    seq_diff, AudioHeader, Codec, ReceiverReport, StreamConfig, AUDIO_HEADER_LEN,
+use echosync_net::{
+    advertise, is_local_address, listen, normalize_pin, DatagramError, ListenOptions,
+    ListenerEvent, NetError, Session, DEFAULT_PORT,
 };
-use std::net::UdpSocket;
+use echosync_proto::{seq_diff, AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-
-const DEFAULT_PORT: u16 = 47000;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("send") => send(&args[1..]),
         Some("receive") => receive(&args[1..]),
+        Some("discover") => remote::discover(&args[1..]),
+        Some("devices") => remote::devices(&args[1..]),
         Some("capture") => capture(&args[1..]),
         _ => {
             eprintln!(
-                "usage:\n  echosync receive [--bind ADDR] [--buffer-ms auto|N] [--min-buffer-ms N] \
+                "usage:\n  echosync receive [--bind ADDR] [--name NAME] [--pair] [--no-mdns] \
+                 [--allow-any-address] [--buffer-ms auto|N] [--min-buffer-ms N] \
                  [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
                  [--output system|none] [--device NAME] [--seconds N]\n  \
-                 echosync send HOST:PORT [--source system|tone] [--device NAME] \
+                 echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
+                 [--source system|tone] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P]\n  \
+                 echosync discover [--seconds N]\n  \
+                 echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]"
             );
             return ExitCode::from(2);
@@ -62,10 +74,6 @@ fn main() -> ExitCode {
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// Largest UDP payload that fits one Ethernet frame (1500 MTU − IPv4 − UDP).
-/// Bigger datagrams are fragmented, and losing any fragment loses the frame.
-const MAX_UNFRAGMENTED: usize = 1472;
 
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
@@ -118,8 +126,18 @@ fn capture_config(args: &[String]) -> Result<CaptureConfig> {
     })
 }
 
+/// Largest frame duration (whole ms) whose datagram fits `max` bytes.
+fn max_frame_ms(cfg: &StreamConfig, bytes_per_sample: usize, max: usize) -> u16 {
+    let per_ms = cfg.sample_rate as usize / 1000 * cfg.channels as usize * bytes_per_sample;
+    (max.saturating_sub(echosync_proto::AUDIO_HEADER_LEN) / per_ms) as u16
+}
+
 fn send(args: &[String]) -> Result<()> {
-    let target = args.first().ok_or("send needs a HOST:PORT target")?;
+    let target_arg = args.first().filter(|a| !a.starts_with("--")).cloned();
+    let pin = match opt(args, "--pin", String::new())?.as_str() {
+        "" => None,
+        p => Some(normalize_pin(p).ok_or("--pin needs 6 digits")?),
+    };
     let source_kind: String = opt(args, "--source", "system".to_string())?;
     // 0 = until Ctrl-C.
     let seconds: f32 = opt(args, "--seconds", 0.0)?;
@@ -135,12 +153,13 @@ fn send(args: &[String]) -> Result<()> {
         bitrate: opt::<u32>(args, "--bitrate", 192)? * 1000,
         expected_loss_pct: opt(args, "--expected-loss", 0)?,
     };
-    // Uncompressed frames use shorter durations so each one fits in a single
-    // unfragmented datagram (see MAX_UNFRAGMENTED).
-    let (codec_kind, default_frame_ms) = match codec_name.as_str() {
-        "opus" => (Codec::Opus, 10),
-        "pcm" => (Codec::PcmS16, 5), // 960 B per frame
-        "raw" => (Codec::PcmF32, 3), // 1152 B per frame
+    let min_bitrate = opt::<u32>(args, "--min-bitrate", 64)? * 1000;
+    // Uncompressed frames use short durations so each one fits in a single
+    // QUIC datagram (QUIC never fragments: larger ones cannot be sent).
+    let (codec_kind, default_frame_ms, sample_bytes) = match codec_name.as_str() {
+        "opus" => (Codec::Opus, 10, 0),
+        "pcm" => (Codec::PcmS16, 5, 2), // 960 B per frame
+        "raw" => (Codec::PcmF32, 3, 4), // 1152 B per frame
         other => return Err(format!("unknown --codec {other:?} (opus|pcm|raw)").into()),
     };
     let cfg = StreamConfig {
@@ -151,14 +170,14 @@ fn send(args: &[String]) -> Result<()> {
     if cfg.frame_ms == 0 {
         return Err("--frame-ms must be at least 1".into());
     }
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(target)?;
-    // Non-blocking so receiver reports can be polled between frames.
-    socket.set_nonblocking(true)?;
     let adapt = codec_kind == Codec::Opus && !flag(args, "--no-adapt");
-    let mut adapter = RateAdapter::new(settings, opt::<u32>(args, "--min-bitrate", 64)? * 1000);
-    let mut report: Option<ReceiverReport> = None;
-    let mut rbuf = [0u8; 512];
+    let name = remote::device_name(args)?;
+    let (identity, mut trust) = remote::load_identity()?;
+    let mut target = remote::resolve_target(target_arg.as_deref(), &trust)?;
+    println!("connecting to {target}...");
+    let mut session = remote::connect_to(&identity, &mut trust, &target, &name, pin)?;
+    // Paired now: reconnects must not try to pair again with the same PIN.
+    target.pin = None;
 
     // A real capture is paced by the sound card; the test tone by a timer.
     let mut capture: Option<CapturedStream> = None;
@@ -172,142 +191,214 @@ fn send(args: &[String]) -> Result<()> {
         other => return Err(format!("unknown --source {other:?} (system|tone)").into()),
     }
 
-    let mut codec = new_codec(codec_kind, &cfg, settings)?;
     let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
-    if codec_kind != Codec::Opus {
-        let bytes = AUDIO_HEADER_LEN + frame_len * if codec_kind == Codec::PcmF32 { 4 } else { 2 };
-        if bytes > MAX_UNFRAGMENTED {
-            println!(
-                "warning: {bytes}-byte datagrams exceed {MAX_UNFRAGMENTED} bytes and will be \
-                 fragmented; use a smaller --frame-ms on lossy networks"
-            );
-        }
-    }
     let mut pcm = vec![0.0f32; frame_len];
-    let mut sent_bytes = 0usize;
     let mut payload = Vec::new();
-    let frames = (seconds * 1000.0 / cfg.frame_ms as f32) as u32;
+    let frames = (seconds * 1000.0 / cfg.frame_ms as f32) as u64;
     let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
     let mut dropped = 0u32;
-
-    println!(
-        "streaming to {target}: {:?}, {} ms frames{}",
-        codec.kind(),
-        cfg.frame_ms,
-        if codec_kind == Codec::Opus {
-            format!(", {} kbps target", settings.bitrate / 1000)
-        } else {
-            String::new()
-        }
-    );
+    let mut too_large = 0u32;
+    let mut total: u64 = 0;
     // Test aid: run the tone's clock fast (+) or slow (−) to exercise the
     // receiver's drift correction. Real captures follow the sound card.
     let skew_ppm: f64 = opt(args, "--clock-skew-ppm", 0.0)?;
     let mut ticker = Ticker::new(Duration::from_secs_f64(
         cfg.frame_ms as f64 / 1000.0 / (1.0 + skew_ppm * 1e-6),
     ));
-    let mut last_report = Instant::now();
-    let mut seq: u32 = 0;
-    while frames == 0 || seq < frames {
-        match capture.as_mut() {
-            Some(c) => c.read(&mut pcm)?,
-            None => {
-                ticker.wait();
-                tone.read(&mut pcm)?;
-            }
-        }
-        codec.encode(&pcm, &mut payload)?;
-        let ts = seq as u64 * cfg.samples_per_channel() as u64;
-        let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
-        if seq == 0 {
-            header = header.with_marker();
-        }
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        if (rng % 10_000) as f32 / 10_000.0 < loss {
-            dropped += 1;
-        } else {
-            match socket.send(&header.encode_packet(&payload)) {
-                Ok(n) => sent_bytes += n,
-                // Socket buffer full: the frame is lost, like on the network.
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => dropped += 1,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        // Receiver reports (about once a second).
-        loop {
-            match socket.recv(&mut rbuf) {
-                Ok(n) => {
-                    let Ok(Some(r)) = ReceiverReport::decode(&rbuf[..n]) else {
-                        continue;
-                    };
-                    report = Some(r);
-                    if !adapt {
-                        continue;
-                    }
-                    if let Some(new) = adapter.on_report(r) {
-                        codec.configure(new)?;
-                        println!(
-                            "adapt: loss {:.1}% -> bitrate {} kbps, expected loss {}%",
-                            adapter.loss_pct(),
-                            new.bitrate / 1000,
-                            new.expected_loss_pct
-                        );
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                // ICMP "port unreachable" (receiver not started yet) surfaces
-                // here on connected UDP sockets: ignore and keep sending.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-                    ) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        seq = seq.wrapping_add(1);
 
-        if last_report.elapsed() >= Duration::from_secs(1) {
-            let kbps = sent_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0;
-            sent_bytes = 0;
-            let capture_info = match &capture {
-                Some(c) => {
-                    let s = c.stats();
-                    let total = (s.captured + s.silence_filled).max(1) as f32;
-                    format!(
-                        " | capture: captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
-                        100.0 * s.captured as f32 / total,
-                        100.0 * s.silence_filled as f32 / total,
-                        c.buffered().as_millis(),
-                        s.dropped_for_latency,
-                        s.overrun
-                    )
-                }
-                None => String::new(),
-            };
-            let receiver_info = match &report {
-                Some(r) => format!(
-                    " | receiver: concealed={} jitter={:.1}ms buffer={}/{}ms drift={:+}ppm{}",
-                    r.concealed,
-                    r.jitter_us as f64 / 1000.0,
-                    r.buffer_level_ms,
-                    r.buffer_target_ms,
-                    r.drift_ppm,
-                    if adapt {
-                        format!(" loss={:.1}%", adapter.loss_pct())
-                    } else {
-                        String::new()
-                    }
-                ),
-                None => " | receiver: no report yet".to_string(),
-            };
-            println!("sent={seq} rate={kbps:.0}kbps{capture_info}{receiver_info}");
-            last_report = Instant::now();
+    loop {
+        let peer = session.peer().clone();
+        println!(
+            "{} {} ({}, {}), rtt {:.1} ms",
+            if peer.newly_paired {
+                "paired with"
+            } else {
+                "connected to"
+            },
+            peer.name,
+            peer.addr,
+            peer.fingerprint.short(),
+            session.rtt().as_secs_f64() * 1e3
+        );
+        if sample_bytes > 0 {
+            let bytes = echosync_proto::AUDIO_HEADER_LEN + frame_len * sample_bytes;
+            let max = session.max_datagram_size().unwrap_or(0);
+            if bytes > max {
+                return Err(format!(
+                    "{bytes}-byte frames do not fit in one {max}-byte datagram; \
+                     use --frame-ms {} or less",
+                    max_frame_ms(&cfg, sample_bytes, max)
+                )
+                .into());
+            }
         }
+        // Each session is a new stream: fresh encoder, sequence and adaptation.
+        let mut codec = new_codec(codec_kind, &cfg, settings)?;
+        let mut adapter = RateAdapter::new(settings, min_bitrate);
+        let mut report: Option<ReceiverReport> = None;
+        session.send_control(Control::StreamConfig {
+            config: cfg,
+            bitrate: if codec_kind == Codec::Opus {
+                settings.bitrate
+            } else {
+                0
+            },
+        });
+        println!(
+            "streaming: {:?}, {} ms frames{}",
+            codec.kind(),
+            cfg.frame_ms,
+            if codec_kind == Codec::Opus {
+                format!(", {} kbps target", settings.bitrate / 1000)
+            } else {
+                String::new()
+            }
+        );
+        let mut sent_bytes = 0usize;
+        let mut last_report = Instant::now();
+        let mut seq: u32 = 0;
+        let mut lost: Option<String> = None;
+        while frames == 0 || total < frames {
+            match capture.as_mut() {
+                Some(c) => c.read(&mut pcm)?,
+                None => {
+                    ticker.wait();
+                    tone.read(&mut pcm)?;
+                }
+            }
+            codec.encode(&pcm, &mut payload)?;
+            let ts = seq as u64 * cfg.samples_per_channel() as u64;
+            let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
+            if seq == 0 {
+                header = header.with_marker();
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            if (rng % 10_000) as f32 / 10_000.0 < loss {
+                dropped += 1;
+            } else {
+                let packet = header.encode_packet(&payload);
+                match session.send_audio(&packet) {
+                    Ok(()) => sent_bytes += packet.len(),
+                    // The path MTU shrank (black-hole fallback): the frame is lost.
+                    Err(DatagramError::TooLarge(max)) => {
+                        too_large += 1;
+                        if too_large == 1 {
+                            eprintln!(
+                                "warning: {}-byte frame exceeds the {max}-byte datagram limit",
+                                packet.len()
+                            );
+                        }
+                    }
+                    Err(DatagramError::Closed) => {}
+                }
+            }
+            // Receiver reports (about once a second).
+            while let Some(msg) = session.try_recv_control() {
+                let Control::Report(r) = msg else { continue };
+                report = Some(r);
+                if !adapt {
+                    continue;
+                }
+                if let Some(new) = adapter.on_report(r) {
+                    codec.configure(new)?;
+                    println!(
+                        "adapt: loss {:.1}% -> bitrate {} kbps, expected loss {}%",
+                        adapter.loss_pct(),
+                        new.bitrate / 1000,
+                        new.expected_loss_pct
+                    );
+                }
+            }
+            seq = seq.wrapping_add(1);
+            total += 1;
+            if let Some(why) = session.closed() {
+                lost = Some(why);
+                break;
+            }
+
+            if last_report.elapsed() >= Duration::from_secs(1) {
+                let kbps = sent_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0;
+                sent_bytes = 0;
+                let capture_info = match &capture {
+                    Some(c) => {
+                        let s = c.stats();
+                        let total = (s.captured + s.silence_filled).max(1) as f32;
+                        format!(
+                            " | capture: captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
+                            100.0 * s.captured as f32 / total,
+                            100.0 * s.silence_filled as f32 / total,
+                            c.buffered().as_millis(),
+                            s.dropped_for_latency,
+                            s.overrun
+                        )
+                    }
+                    None => String::new(),
+                };
+                let receiver_info = match &report {
+                    Some(r) => format!(
+                        " | receiver: concealed={} jitter={:.1}ms buffer={}/{}ms drift={:+}ppm{}",
+                        r.concealed,
+                        r.jitter_us as f64 / 1000.0,
+                        r.buffer_level_ms,
+                        r.buffer_target_ms,
+                        r.drift_ppm,
+                        if adapt {
+                            format!(" loss={:.1}%", adapter.loss_pct())
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    None => " | receiver: no report yet".to_string(),
+                };
+                println!(
+                    "sent={seq} rate={kbps:.0}kbps rtt={:.1}ms{capture_info}{receiver_info}",
+                    session.rtt().as_secs_f64() * 1e3
+                );
+                last_report = Instant::now();
+            }
+        }
+        let Some(why) = lost else {
+            session.send_control(Control::Stop);
+            break;
+        };
+
+        // The receiver went away (restarted, network change): keep trying.
+        println!("connection lost: {why}");
+        drop(session);
+        session = loop {
+            std::thread::sleep(Duration::from_secs(1));
+            // Keep the capture from piling up stale audio while waiting.
+            if let Some(c) = capture.as_mut() {
+                while c.buffered() >= Duration::from_millis(cfg.frame_ms as u64) {
+                    c.read(&mut pcm)?;
+                }
+            }
+            // A discovered receiver may come back at another address.
+            if !target_arg.as_deref().is_some_and(|a| a.contains(':')) {
+                if let Ok(t) = remote::resolve_target(target_arg.as_deref(), &trust) {
+                    target = remote::Target { pin: None, ..t };
+                }
+            }
+            println!("reconnecting to {target}...");
+            match remote::connect_to(&identity, &mut trust, &target, &name, None) {
+                Ok(s) => {
+                    // Restart the tone clock, or it would burst out every frame
+                    // it "missed" while disconnected.
+                    ticker = Ticker::new(ticker.period);
+                    break s;
+                }
+                Err(e) => {
+                    if let Some(NetError::Rejected(_)) = e.downcast_ref::<NetError>() {
+                        return Err(e);
+                    }
+                    println!("  {e}");
+                }
+            }
+        };
     }
-    println!("done: {seq} frames, {dropped} dropped on purpose");
+    println!("done: {total} frames, {dropped} dropped on purpose, {too_large} too large");
     Ok(())
 }
 
@@ -338,8 +429,109 @@ fn capture(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Receiver state that belongs to one sender's stream; rebuilt when a new
+/// sender connects.
+struct Stream {
+    jitter: JitterBuffer,
+    estimator: JitterEstimator,
+    drift: DriftController,
+    /// Replaced by whatever codec the packet headers announce.
+    codec: Box<dyn AudioCodec>,
+    /// Interleaved samples per frame; follows the sender.
+    frame_len: usize,
+    buffer_target: Duration,
+    decode_errors: u64,
+    highest_seq: Option<u32>,
+    playing: bool,
+    started: Instant,
+}
+
+impl Stream {
+    fn new(cfg: &StreamConfig, buffer_target: Duration, queue_target: Duration) -> Result<Self> {
+        let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
+        Ok(Self {
+            jitter: JitterBuffer::new(target_frames(cfg, frame_len, buffer_target)),
+            estimator: JitterEstimator::new(cfg.sample_rate),
+            // The controller holds the *total* buffered audio (jitter buffer +
+            // device queue): it changes smoothly, while each part jumps by
+            // whole frames.
+            drift: DriftController::new(buffer_target + queue_target, 2000),
+            codec: new_codec(Codec::PcmS16, cfg, Default::default())?,
+            frame_len,
+            buffer_target,
+            decode_errors: 0,
+            highest_seq: None,
+            playing: false,
+            started: Instant::now(),
+        })
+    }
+
+    /// Takes in one audio datagram.
+    fn on_packet(&mut self, cfg: &StreamConfig, packet: &[u8]) {
+        let (h, payload) = match AudioHeader::decode_packet(packet) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("bad packet: {e}");
+                return;
+            }
+        };
+        // decode_packet already validated the codec id.
+        let Ok(kind) = h.codec() else { return };
+        self.estimator
+            .on_packet(self.started.elapsed(), h.timestamp);
+        if kind != self.codec.kind() {
+            match new_codec(kind, cfg, Default::default()) {
+                Ok(c) => {
+                    println!("stream codec: {kind:?}");
+                    self.codec = c;
+                    // Frames of the old codec cannot be decoded any more.
+                    if self.jitter.stats().received > 0 {
+                        self.jitter.reset();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("dropping packet: {e}");
+                    return;
+                }
+            }
+        }
+        // Follow the sender's frame duration (Opus 10 ms, PCM 5 ms, raw 3 ms
+        // by default, or --frame-ms).
+        if let Ok(n) = self.codec.packet_samples(payload) {
+            if n != self.frame_len {
+                self.frame_len = n;
+                self.jitter
+                    .set_target(target_frames(cfg, n, self.buffer_target));
+                println!(
+                    "frame size: {:.1} ms, jitter buffer {} frames",
+                    frame_duration(cfg, n).as_secs_f64() * 1000.0,
+                    self.jitter.target()
+                );
+            }
+        }
+        if h.is_marker() && self.jitter.depth() > 0 {
+            self.jitter.reset();
+        }
+        if self.highest_seq.is_none_or(|s| seq_diff(h.sequence, s) > 0) {
+            self.highest_seq = Some(h.sequence);
+        }
+        self.jitter.push(h.sequence, payload.to_vec());
+    }
+}
+
+/// Frames needed to cover `target`, rounded up.
+fn target_frames(cfg: &StreamConfig, frame_len: usize, target: Duration) -> usize {
+    let per_channel = (frame_len / cfg.channels as usize).max(1);
+    ((target.as_secs_f64() * cfg.sample_rate as f64).ceil() as usize).div_ceil(per_channel)
+}
+
+fn frame_duration(cfg: &StreamConfig, frame_len: usize) -> Duration {
+    Duration::from_secs_f64((frame_len / cfg.channels as usize) as f64 / cfg.sample_rate as f64)
+}
+
 fn receive(args: &[String]) -> Result<()> {
-    let bind: String = opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?;
+    let bind: std::net::SocketAddr =
+        opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
     // Jitter buffer: "auto" follows measured network jitter within
     // [min, max]; a number fixes it.
     let buffer_opt: String = opt(args, "--buffer-ms", "auto".to_string())?;
@@ -359,10 +551,12 @@ fn receive(args: &[String]) -> Result<()> {
     let queue_ms: u64 = opt(args, "--queue-ms", 20)?;
     // 0 = until Ctrl-C.
     let seconds: f32 = opt(args, "--seconds", 0.0)?;
+    let allow_any_address = flag(args, "--allow-any-address");
+    if !allow_any_address && !bind.ip().is_unspecified() && !is_local_address(bind.ip()) {
+        println!("warning: {bind} is not a local-network address; senders will be refused");
+    }
 
     let cfg = StreamConfig::default();
-    // Interleaved samples per frame; follows the sender (see below).
-    let mut frame_len = cfg.samples_per_channel() * cfg.channels as usize;
     let playback_config = PlaybackConfig {
         sample_rate: cfg.sample_rate,
         channels: cfg.channels,
@@ -376,115 +570,136 @@ fn receive(args: &[String]) -> Result<()> {
     };
     let queue_target = Duration::from_millis(queue_ms);
 
-    let socket = UdpSocket::bind(&bind)?;
-    socket.set_nonblocking(true)?;
-    let mut buffer_target = fixed_buffer.unwrap_or(Duration::from_millis(40));
-    // Frames needed to cover `target`, rounded up.
-    let target_frames = |frame_len: usize, target: Duration| {
-        let per_channel = (frame_len / cfg.channels as usize).max(1);
-        ((target.as_secs_f64() * cfg.sample_rate as f64).ceil() as usize).div_ceil(per_channel)
+    let name = remote::device_name(args)?;
+    let (identity, trust) = remote::load_identity()?;
+    let listener = listen(
+        &identity,
+        trust,
+        ListenOptions {
+            bind,
+            name: name.clone(),
+            allow_any_address,
+        },
+    )?;
+    let port = listener.local_addr().port();
+    let _advert = if flag(args, "--no-mdns") {
+        None
+    } else {
+        match advertise(&name, &identity.fingerprint, port) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                println!(
+                    "warning: not discoverable on the network ({e}); senders need this address"
+                );
+                None
+            }
+        }
     };
-    let frame_duration = |frame_len: usize| {
-        Duration::from_secs_f64((frame_len / cfg.channels as usize) as f64 / cfg.sample_rate as f64)
-    };
-    let mut jitter = JitterBuffer::new(target_frames(frame_len, buffer_target));
-    let mut estimator = JitterEstimator::new(cfg.sample_rate);
-    // The controller holds the *total* buffered audio (jitter buffer + device
-    // queue): it changes smoothly, while each part jumps by whole frames.
-    let mut drift = DriftController::new(buffer_target + queue_target, 2000);
-    let mut resampler = Resampler::new(cfg.channels);
-    let mut resampled = Vec::with_capacity(frame_len * 2);
-    let mut playing = false;
-    let mut last_tick = Instant::now();
-    // Replaced by whatever codec the first packet header announces.
-    let mut codec: Box<dyn AudioCodec> = new_codec(Codec::PcmS16, &cfg, Default::default())?;
-    let mut decode_errors = 0u64;
-    let mut rx_bytes = 0usize;
-    // Where reports go: the address the audio comes from.
-    let mut peer: Option<std::net::SocketAddr> = None;
-    let mut highest_seq: Option<u32> = None;
-    let mut pcm = Vec::with_capacity(frame_len);
-    let mut buf = [0u8; 65_536];
-    let mut peak = 0.0f32;
-
     println!(
-        "listening on {bind}, playing to {output} output \
+        "receiver {name:?} ({}) listening on {}, playing to {output} output \
          (jitter buffer {buffer_opt} ms, device queue {queue_ms} ms, drift correction {}); \
          Ctrl-C to stop",
+        identity.fingerprint.short(),
+        listener.local_addr(),
         if drift_enabled { "on" } else { "off" }
     );
+    if flag(args, "--pair") || !listener.has_paired_senders() {
+        let pin = listener.open_pairing();
+        remote::show_pairing(&pin, &identity.fingerprint, port);
+    }
+
+    let initial_target = fixed_buffer.unwrap_or(Duration::from_millis(40));
+    let mut stream = Stream::new(&cfg, initial_target, queue_target)?;
+    let mut session: Option<Session> = None;
+    let mut resampler = Resampler::new(cfg.channels);
+    let mut resampled = Vec::with_capacity(stream.frame_len * 2);
+    let mut last_tick = Instant::now();
+    let mut rx_bytes = 0usize;
+    let mut pcm = Vec::with_capacity(stream.frame_len);
+    let mut peak = 0.0f32;
+
     let started = Instant::now();
     let mut last_report = Instant::now();
     while seconds <= 0.0 || started.elapsed().as_secs_f32() < seconds {
-        // Drain everything that arrived.
-        loop {
-            match socket.recv_from(&mut buf) {
-                Ok((n, from)) => match AudioHeader::decode_packet(&buf[..n]) {
-                    Ok((h, payload)) => {
-                        rx_bytes += n;
-                        // decode_packet already validated the codec id.
-                        let kind = h.codec()?;
-                        estimator.on_packet(started.elapsed(), h.timestamp);
-                        if kind != codec.kind() {
-                            match new_codec(kind, &cfg, Default::default()) {
-                                Ok(c) => {
-                                    println!("stream codec: {kind:?}");
-                                    codec = c;
-                                    // Frames of the old codec cannot be decoded any more.
-                                    if jitter.stats().received > 0 {
-                                        jitter.reset();
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("dropping packet: {e}");
-                                    continue;
-                                }
-                            }
-                        }
-                        // Follow the sender's frame duration (Opus 10 ms,
-                        // PCM 5 ms, raw 3 ms by default, or --frame-ms).
-                        if let Ok(n) = codec.packet_samples(payload) {
-                            if n != frame_len {
-                                frame_len = n;
-                                jitter.set_target(target_frames(n, buffer_target));
-                                println!(
-                                    "frame size: {:.1} ms, jitter buffer {} frames",
-                                    (n / cfg.channels as usize) as f64 * 1000.0
-                                        / cfg.sample_rate as f64,
-                                    jitter.target()
-                                );
-                            }
-                        }
-                        if h.is_marker() && jitter.depth() > 0 {
-                            jitter.reset();
-                        }
-                        peer = Some(from);
-                        if highest_seq.is_none_or(|s| seq_diff(h.sequence, s) > 0) {
-                            highest_seq = Some(h.sequence);
-                        }
-                        jitter.push(h.sequence, payload.to_vec());
+        while let Some(event) = listener.try_event() {
+            match event {
+                ListenerEvent::Connected(s) => {
+                    let p = s.peer();
+                    println!(
+                        "streaming from {} ({}, {})",
+                        p.name,
+                        p.addr,
+                        p.fingerprint.short()
+                    );
+                    if let Some(old) = session.replace(s) {
+                        println!("  (replaces {})", old.peer().name);
                     }
-                    Err(e) => eprintln!("bad packet: {e}"),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e.into()),
+                    // A new sender is a new stream: new clock, new timeline.
+                    stream = Stream::new(&cfg, stream.buffer_target, queue_target)?;
+                }
+                ListenerEvent::Paired { name, fingerprint } => {
+                    println!(
+                        "paired with {name} ({}); pairing closed",
+                        fingerprint.short()
+                    )
+                }
+                ListenerEvent::Refused { addr, reason } => println!("refused {addr}: {reason}"),
+                ListenerEvent::NewPin(pin) => {
+                    println!("too many wrong PINs: new PIN");
+                    remote::show_pairing(&pin, &identity.fingerprint, port);
+                }
+            }
+        }
+        if let Some(why) = session.as_ref().and_then(Session::closed) {
+            println!("sender disconnected: {why}");
+            session = None;
+        }
+
+        // Drain everything that arrived.
+        if let Some(s) = &session {
+            while let Some(packet) = s.try_recv_audio() {
+                rx_bytes += packet.len();
+                stream.on_packet(&cfg, &packet);
+            }
+            while let Some(msg) = s.try_recv_control() {
+                match msg {
+                    Control::StreamConfig { config, bitrate } => println!(
+                        "stream: {:?}, {} ms frames{}",
+                        config.codec,
+                        config.frame_ms,
+                        if bitrate > 0 {
+                            format!(", {} kbps", bitrate / 1000)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    Control::Stop => println!("sender stopped the stream"),
+                    _ => {}
+                }
             }
         }
 
         // Adaptive target: follow measured jitter, ignoring small changes.
         if fixed_buffer.is_none() {
-            let t = estimator.target(frame_duration(frame_len), min_buffer, max_buffer);
-            if t.abs_diff(buffer_target) > Duration::from_millis(2) {
-                buffer_target = t;
-                jitter.set_target(target_frames(frame_len, t));
-                drift.set_target(t + queue_target);
+            let t = stream.estimator.target(
+                frame_duration(&cfg, stream.frame_len),
+                min_buffer,
+                max_buffer,
+            );
+            if t.abs_diff(stream.buffer_target) > Duration::from_millis(2) {
+                stream.buffer_target = t;
+                stream
+                    .jitter
+                    .set_target(target_frames(&cfg, stream.frame_len, t));
+                stream.drift.set_target(t + queue_target);
             }
         }
         // Drift: hold the jitter buffer at its target by nudging the playback rate.
         let now = Instant::now();
-        let level = frame_duration(frame_len) * jitter.depth() as u32 + out.queued();
-        if drift_enabled && playing {
-            drift.update(level, now - last_tick);
+        let level =
+            frame_duration(&cfg, stream.frame_len) * stream.jitter.depth() as u32 + out.queued();
+        if drift_enabled && stream.playing {
+            stream.drift.update(level, now - last_tick);
         }
         last_tick = now;
 
@@ -493,22 +708,22 @@ fn receive(args: &[String]) -> Result<()> {
         while out.queued() < queue_target {
             pcm.clear();
             let kind = next_frame(
-                &mut jitter,
-                codec.as_mut(),
-                frame_len,
-                &mut decode_errors,
+                &mut stream.jitter,
+                stream.codec.as_mut(),
+                stream.frame_len,
+                &mut stream.decode_errors,
                 &mut pcm,
             )?;
-            playing = kind != Next::Buffering;
+            stream.playing = kind != Next::Buffering;
             if kind == Next::Underrun {
                 // Ran dry: the frame was concealed; stop the drift
                 // controller from draining harder.
-                drift.on_underrun();
+                stream.drift.on_underrun();
             }
             peak = pcm.iter().fold(peak, |p, s| p.max(s.abs()));
             if drift_enabled {
                 resampled.clear();
-                resampler.process(&pcm, drift.ratio(), &mut resampled);
+                resampler.process(&pcm, stream.drift.ratio(), &mut resampled);
                 out.write(&resampled)?;
             } else {
                 out.write(&pcm)?;
@@ -516,49 +731,50 @@ fn receive(args: &[String]) -> Result<()> {
         }
 
         if last_report.elapsed() >= Duration::from_secs(1) {
-            let s = jitter.stats();
-            let o = out.stats();
-            println!(
-                "rx={} ({:.0}kbps) played={} concealed={} underrun={} rebuffer={} late={} dup={} \
-                 resets={} depth={} \
-                 bad={decode_errors} | out: queued={}ms device-underrun={}ms peak={:.2} \
-                 | buffer: target={}ms level={}ms jitter={:.1}ms spike={:.0}ms drift={:+.0}ppm",
-                s.received,
-                rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
-                s.played,
-                s.missing,
-                s.underruns,
-                s.rebuffers,
-                s.late,
-                s.duplicate,
-                s.resets,
-                jitter.depth(),
-                out.queued().as_millis(),
-                o.underrun * 1000 / cfg.sample_rate as u64,
-                peak,
-                buffer_target.as_millis(),
-                level.saturating_sub(queue_target).as_millis(),
-                estimator.jitter().as_secs_f64() * 1e3,
-                estimator.delay_peak().as_secs_f64() * 1e3,
-                drift.ppm()
-            );
-            if let Some(peer) = peer {
-                let r = ReceiverReport {
-                    highest_sequence: highest_seq.unwrap_or(0),
+            if let Some(sess) = &session {
+                let s = stream.jitter.stats();
+                let o = out.stats();
+                println!(
+                    "rx={} ({:.0}kbps) played={} concealed={} underrun={} rebuffer={} late={} dup={} \
+                     resets={} depth={} \
+                     bad={} | out: queued={}ms device-underrun={}ms peak={:.2} \
+                     | buffer: target={}ms level={}ms jitter={:.1}ms spike={:.0}ms drift={:+.0}ppm \
+                     | rtt={:.1}ms",
+                    s.received,
+                    rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
+                    s.played,
+                    s.missing,
+                    s.underruns,
+                    s.rebuffers,
+                    s.late,
+                    s.duplicate,
+                    s.resets,
+                    stream.jitter.depth(),
+                    stream.decode_errors,
+                    out.queued().as_millis(),
+                    o.underrun * 1000 / cfg.sample_rate as u64,
+                    peak,
+                    stream.buffer_target.as_millis(),
+                    level.saturating_sub(queue_target).as_millis(),
+                    stream.estimator.jitter().as_secs_f64() * 1e3,
+                    stream.estimator.delay_peak().as_secs_f64() * 1e3,
+                    stream.drift.ppm(),
+                    sess.rtt().as_secs_f64() * 1e3
+                );
+                sess.send_control(Control::Report(ReceiverReport {
+                    highest_sequence: stream.highest_seq.unwrap_or(0),
                     received: s.received as u32,
                     // Frames that failed to decode were concealed, not played.
-                    played: s.played.saturating_sub(decode_errors) as u32,
-                    concealed: (s.missing + decode_errors) as u32,
-                    jitter_us: (estimator.jitter().as_secs_f64() * 1e6) as u32,
-                    buffer_target_ms: buffer_target.as_millis().min(u16::MAX as u128) as u16,
+                    played: s.played.saturating_sub(stream.decode_errors) as u32,
+                    concealed: (s.missing + stream.decode_errors) as u32,
+                    jitter_us: (stream.estimator.jitter().as_secs_f64() * 1e6) as u32,
+                    buffer_target_ms: stream.buffer_target.as_millis().min(u16::MAX as u128) as u16,
                     buffer_level_ms: level
                         .saturating_sub(queue_target)
                         .as_millis()
                         .min(u16::MAX as u128) as u16,
-                    drift_ppm: drift.ppm().round() as i32,
-                };
-                // Best effort: a lost report is covered by the next one.
-                let _ = socket.send_to(&r.encode(), peer);
+                    drift_ppm: stream.drift.ppm().round() as i32,
+                }));
             }
             peak = 0.0;
             rx_bytes = 0;

@@ -1,0 +1,631 @@
+//! QUIC sessions: connection setup, pairing handshake, and a non-blocking
+//! API for the audio loops.
+
+use crate::pairing::{random_pin, PakeStart, Side};
+use crate::{
+    is_local_address, tls, Fingerprint, Identity, NetError, PeerRole, TrustStore, TrustedPeer,
+};
+use bytes::Bytes;
+use echosync_proto::{encode_control, Control, ControlDecoder, RejectReason, CONTROL_VERSION};
+use std::net::SocketAddr;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::time::timeout;
+
+/// Wrong PINs accepted before the receiver picks a new one.
+pub const MAX_PIN_FAILURES: u32 = 5;
+
+/// Time allowed for each handshake step.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// QUIC application close codes.
+const CLOSE_NORMAL: u32 = 0;
+const CLOSE_REJECTED: u32 = 1;
+const CLOSE_PROTOCOL: u32 = 2;
+
+/// The network runtime. Global, so it is never dropped from inside one of its
+/// own tasks.
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("echosync-net")
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
+fn conn_err(e: impl std::fmt::Display) -> NetError {
+    NetError::Connection(e.to_string())
+}
+
+async fn write_msg(send: &mut quinn::SendStream, msg: &Control) -> Result<(), NetError> {
+    send.write_all(&encode_control(msg)).await.map_err(conn_err)
+}
+
+async fn read_msg(
+    recv: &mut quinn::RecvStream,
+    dec: &mut ControlDecoder,
+) -> Result<Control, NetError> {
+    let mut buf = [0u8; 2048];
+    loop {
+        if let Some(m) = dec
+            .next_message()
+            .map_err(|e| NetError::Protocol(e.to_string()))?
+        {
+            return Ok(m);
+        }
+        match timeout(STEP_TIMEOUT, recv.read(&mut buf)).await {
+            Err(_) => return Err(NetError::Timeout),
+            Ok(Ok(Some(n))) => dec.push(&buf[..n]),
+            Ok(Ok(None)) => return Err(NetError::Protocol("control stream ended".into())),
+            Ok(Err(e)) => return Err(conn_err(e)),
+        }
+    }
+}
+
+fn unexpected(m: &Control) -> NetError {
+    NetError::Protocol(format!("unexpected message {m:?}"))
+}
+
+/// The other end of a session.
+#[derive(Debug, Clone)]
+pub struct PeerInfo {
+    pub name: String,
+    pub fingerprint: Fingerprint,
+    pub addr: SocketAddr,
+    /// Paired with a PIN while setting up this session.
+    pub newly_paired: bool,
+}
+
+/// Why an audio datagram could not be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatagramError {
+    /// Larger than the path allows; carries the current limit.
+    TooLarge(usize),
+    Closed,
+}
+
+/// An established, authenticated connection.
+pub struct Session {
+    conn: quinn::Connection,
+    /// Client sessions own their endpoint, to flush the close on drop.
+    endpoint: Option<quinn::Endpoint>,
+    peer: PeerInfo,
+    control_tx: tokio_mpsc::UnboundedSender<Control>,
+    control_rx: std_mpsc::Receiver<Control>,
+    audio_rx: std_mpsc::Receiver<Bytes>,
+}
+
+impl Session {
+    fn start(
+        conn: quinn::Connection,
+        endpoint: Option<quinn::Endpoint>,
+        peer: PeerInfo,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        mut dec: ControlDecoder,
+    ) -> Self {
+        let (control_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Control>();
+        let (in_tx, control_rx) = std_mpsc::channel();
+        let (audio_tx, audio_rx) = std_mpsc::channel();
+
+        rt().spawn(async move {
+            while let Some(m) = out_rx.recv().await {
+                if write_msg(&mut send, &m).await.is_err() {
+                    return;
+                }
+            }
+            let _ = send.finish();
+        });
+        let c = conn.clone();
+        rt().spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                loop {
+                    match dec.next_message() {
+                        Ok(Some(m)) => {
+                            if in_tx.send(m).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            c.close(CLOSE_PROTOCOL.into(), b"malformed control message");
+                            return;
+                        }
+                    }
+                }
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => dec.push(&buf[..n]),
+                    _ => return,
+                }
+            }
+        });
+        let c = conn.clone();
+        rt().spawn(async move {
+            while let Ok(d) = c.read_datagram().await {
+                if audio_tx.send(d).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            conn,
+            endpoint,
+            peer,
+            control_tx,
+            control_rx,
+            audio_rx,
+        }
+    }
+
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer
+    }
+
+    /// Sends one audio packet as an unreliable datagram. Never blocks: when
+    /// the link is congested, quinn drops the oldest queued datagrams.
+    pub fn send_audio(&self, packet: &[u8]) -> Result<(), DatagramError> {
+        use quinn::SendDatagramError as E;
+        match self.conn.send_datagram(Bytes::copy_from_slice(packet)) {
+            Ok(()) => Ok(()),
+            Err(E::TooLarge) => Err(DatagramError::TooLarge(
+                self.conn.max_datagram_size().unwrap_or(0),
+            )),
+            Err(_) => Err(DatagramError::Closed),
+        }
+    }
+
+    /// The next audio datagram received, if any.
+    pub fn try_recv_audio(&self) -> Option<Bytes> {
+        self.audio_rx.try_recv().ok()
+    }
+
+    /// Queues a control message (reliable, in order).
+    pub fn send_control(&self, msg: Control) {
+        let _ = self.control_tx.send(msg);
+    }
+
+    /// The next control message received, if any.
+    pub fn try_recv_control(&self) -> Option<Control> {
+        self.control_rx.try_recv().ok()
+    }
+
+    /// Largest audio datagram the path currently carries.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
+    }
+
+    /// `Some(reason)` once the connection has ended.
+    pub fn closed(&self) -> Option<String> {
+        self.conn.close_reason().map(|e| match e {
+            quinn::ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_NORMAL.into() => {
+                "closed by peer".to_string()
+            }
+            quinn::ConnectionError::TimedOut => "peer stopped responding".to_string(),
+            quinn::ConnectionError::LocallyClosed => "closed".to_string(),
+            other => other.to_string(),
+        })
+    }
+
+    /// Closes the session, telling the peer it was on purpose.
+    pub fn close(&self) {
+        self.conn.close(CLOSE_NORMAL.into(), b"bye");
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+        // Give the endpoint a moment to deliver the close, so the peer does
+        // not wait for an idle timeout.
+        if let Some(ep) = self.endpoint.take() {
+            if tokio::runtime::Handle::try_current().is_err() {
+                rt().block_on(async {
+                    let _ = timeout(Duration::from_millis(300), ep.wait_idle()).await;
+                });
+            }
+        }
+    }
+}
+
+/// How a sender connects.
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    /// Our display name, shown by the receiver.
+    pub name: String,
+    /// PIN shown by the receiver; pairs (or re-pairs) when set.
+    pub pin: Option<String>,
+    /// The receiver's fingerprint when known out of band (QR code / link).
+    pub expected: Option<Fingerprint>,
+    pub timeout: Duration,
+}
+
+/// Connects to a receiver: TLS, then pairing (with a PIN) or the pinned
+/// fingerprint check. On success, the receiver is (re)saved in `trust`.
+pub fn connect(
+    identity: &Identity,
+    trust: &mut TrustStore,
+    addr: SocketAddr,
+    opts: &ConnectOptions,
+) -> Result<Session, NetError> {
+    rt().block_on(async {
+        match timeout(opts.timeout, connect_inner(identity, trust, addr, opts)).await {
+            Ok(r) => r,
+            Err(_) => Err(NetError::Timeout),
+        }
+    })
+}
+
+async fn connect_inner(
+    identity: &Identity,
+    trust: &mut TrustStore,
+    addr: SocketAddr,
+    opts: &ConnectOptions,
+) -> Result<Session, NetError> {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(tls::client_config(identity)?);
+    let conn = endpoint
+        .connect(addr, "echosync")
+        .map_err(conn_err)?
+        .await
+        .map_err(conn_err)?;
+    let receiver_fp = tls::peer_fingerprint(&conn)?;
+    if let Some(expected) = opts.expected {
+        if expected != receiver_fp {
+            return Err(NetError::FingerprintMismatch {
+                expected,
+                actual: receiver_fp,
+            });
+        }
+    }
+    if opts.pin.is_none() && !trust.is_trusted(&receiver_fp, PeerRole::Receiver) {
+        conn.close(CLOSE_NORMAL.into(), b"pin required");
+        return Err(NetError::PinRequired {
+            fingerprint: receiver_fp,
+        });
+    }
+
+    let (mut send, mut recv) = conn.open_bi().await.map_err(conn_err)?;
+    let mut dec = ControlDecoder::new();
+    let pake = opts.pin.as_deref().map(|p| PakeStart::new(p, Side::Sender));
+    write_msg(
+        &mut send,
+        &Control::Hello {
+            name: opts.name.clone(),
+            version: CONTROL_VERSION,
+            pake: pake.as_ref().map(|p| p.message.clone()),
+        },
+    )
+    .await?;
+
+    let mut newly_paired = false;
+    if let Some(pake) = pake {
+        let challenge = match read_msg(&mut recv, &mut dec).await? {
+            Control::PairChallenge { pake } => pake,
+            Control::Reject { reason } => return Err(NetError::Rejected(reason)),
+            m => return Err(unexpected(&m)),
+        };
+        let key = pake.finish(&challenge, identity.fingerprint, receiver_fp)?;
+        write_msg(&mut send, &Control::PairConfirm { mac: key.confirm() }).await?;
+        match read_msg(&mut recv, &mut dec).await? {
+            Control::PairConfirm { mac } if key.verify(&mac) => newly_paired = true,
+            Control::PairConfirm { .. } => {
+                conn.close(CLOSE_REJECTED.into(), b"pairing failed");
+                return Err(NetError::PeerFailedPairing);
+            }
+            Control::Reject { reason } => return Err(NetError::Rejected(reason)),
+            m => return Err(unexpected(&m)),
+        }
+    }
+    let name = match read_msg(&mut recv, &mut dec).await? {
+        Control::Welcome { name, .. } => name,
+        Control::Reject { reason } => return Err(NetError::Rejected(reason)),
+        m => return Err(unexpected(&m)),
+    };
+    trust.upsert(TrustedPeer {
+        fingerprint: receiver_fp,
+        role: PeerRole::Receiver,
+        name: name.clone(),
+        last_addr: Some(addr),
+    });
+    trust.save()?;
+    let peer = PeerInfo {
+        name,
+        fingerprint: receiver_fp,
+        addr,
+        newly_paired,
+    };
+    Ok(Session::start(conn, Some(endpoint), peer, send, recv, dec))
+}
+
+/// How a receiver listens.
+#[derive(Debug, Clone)]
+pub struct ListenOptions {
+    pub bind: SocketAddr,
+    /// Our display name, shown by senders.
+    pub name: String,
+    /// Accept connections from outside the local network.
+    pub allow_any_address: bool,
+}
+
+/// Something that happened on a [`Listener`].
+pub enum ListenerEvent {
+    /// A sender connected and was authenticated.
+    Connected(Session),
+    /// A new sender was paired (a `Connected` event follows).
+    Paired {
+        name: String,
+        fingerprint: Fingerprint,
+    },
+    /// A connection was refused or its setup failed.
+    Refused { addr: SocketAddr, reason: String },
+    /// Too many wrong PINs: the pairing PIN changed.
+    NewPin(String),
+}
+
+struct PairingWindow {
+    pin: String,
+    failures: u32,
+}
+
+struct Shared {
+    trust: TrustStore,
+    pairing: Option<PairingWindow>,
+}
+
+/// A receiver endpoint accepting senders.
+pub struct Listener {
+    endpoint: quinn::Endpoint,
+    events: std_mpsc::Receiver<ListenerEvent>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Listener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoint.local_addr().expect("bound endpoint")
+    }
+
+    pub fn try_event(&self) -> Option<ListenerEvent> {
+        self.events.try_recv().ok()
+    }
+
+    /// Starts accepting new senders with a fresh PIN, which it returns. The
+    /// window closes after one successful pairing.
+    pub fn open_pairing(&self) -> String {
+        let pin = random_pin();
+        self.shared.lock().unwrap().pairing = Some(PairingWindow {
+            pin: pin.clone(),
+            failures: 0,
+        });
+        pin
+    }
+
+    pub fn close_pairing(&self) {
+        self.shared.lock().unwrap().pairing = None;
+    }
+
+    pub fn pairing_pin(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .unwrap()
+            .pairing
+            .as_ref()
+            .map(|w| w.pin.clone())
+    }
+
+    /// Whether any sender is paired with this receiver.
+    pub fn has_paired_senders(&self) -> bool {
+        self.shared.lock().unwrap().trust.has_role(PeerRole::Sender)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.endpoint
+            .close(CLOSE_NORMAL.into(), b"receiver stopped");
+    }
+}
+
+/// Starts a receiver endpoint. Paired senders are checked against `trust`;
+/// newly paired ones are added to it and saved.
+pub fn listen(
+    identity: &Identity,
+    trust: TrustStore,
+    opts: ListenOptions,
+) -> Result<Listener, NetError> {
+    let _guard = rt().enter();
+    let endpoint = quinn::Endpoint::server(tls::server_config(identity)?, opts.bind)?;
+    let shared = Arc::new(Mutex::new(Shared {
+        trust,
+        pairing: None,
+    }));
+    let (events_tx, events) = std_mpsc::channel();
+    let ep = endpoint.clone();
+    let our_fp = identity.fingerprint;
+    let sh = shared.clone();
+    rt().spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let addr = incoming.remote_address();
+            if !opts.allow_any_address && !is_local_address(addr.ip()) {
+                incoming.refuse();
+                let _ = events_tx.send(ListenerEvent::Refused {
+                    addr,
+                    reason: "not on the local network (see --allow-any-address)".into(),
+                });
+                continue;
+            }
+            let (tx, sh, name) = (events_tx.clone(), sh.clone(), opts.name.clone());
+            rt().spawn(async move {
+                let result = match incoming.await {
+                    Ok(conn) => accept_inner(conn, our_fp, &name, &sh, &tx).await,
+                    Err(e) => Err(conn_err(e)),
+                };
+                let event = match result {
+                    Ok(s) => ListenerEvent::Connected(s),
+                    Err(e) => ListenerEvent::Refused {
+                        addr,
+                        reason: e.to_string(),
+                    },
+                };
+                let _ = tx.send(event);
+            });
+        }
+    });
+    Ok(Listener {
+        endpoint,
+        events,
+        shared,
+    })
+}
+
+/// Tells the sender why, then closes.
+async fn reject(
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    reason: RejectReason,
+) -> NetError {
+    let _ = write_msg(send, &Control::Reject { reason }).await;
+    let _ = send.finish();
+    // Let the sender read the reason and close first.
+    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+    conn.close(CLOSE_REJECTED.into(), b"rejected");
+    NetError::Rejected(reason)
+}
+
+async fn accept_inner(
+    conn: quinn::Connection,
+    our_fp: Fingerprint,
+    our_name: &str,
+    shared: &Mutex<Shared>,
+    events: &std_mpsc::Sender<ListenerEvent>,
+) -> Result<Session, NetError> {
+    let sender_fp = tls::peer_fingerprint(&conn)?;
+    let (mut send, mut recv) = match timeout(STEP_TIMEOUT, conn.accept_bi()).await {
+        Err(_) => return Err(NetError::Timeout),
+        Ok(r) => r.map_err(conn_err)?,
+    };
+    let mut dec = ControlDecoder::new();
+    let (name, pake) = match read_msg(&mut recv, &mut dec).await? {
+        Control::Hello { version, .. } if version != CONTROL_VERSION => {
+            return Err(reject(
+                &conn,
+                &mut send,
+                RejectReason::VersionMismatch(CONTROL_VERSION),
+            )
+            .await)
+        }
+        Control::Hello { name, pake, .. } => (name, pake),
+        m => return Err(unexpected(&m)),
+    };
+
+    let mut newly_paired = false;
+    match pake {
+        Some(sender_msg) => {
+            let pin = shared
+                .lock()
+                .unwrap()
+                .pairing
+                .as_ref()
+                .map(|w| w.pin.clone());
+            let Some(pin) = pin else {
+                return Err(reject(&conn, &mut send, RejectReason::PairingClosed).await);
+            };
+            let start = PakeStart::new(&pin, Side::Receiver);
+            write_msg(
+                &mut send,
+                &Control::PairChallenge {
+                    pake: start.message.clone(),
+                },
+            )
+            .await?;
+            let key = start.finish(&sender_msg, sender_fp, our_fp)?;
+            let mac = match read_msg(&mut recv, &mut dec).await? {
+                Control::PairConfirm { mac } => mac,
+                m => return Err(unexpected(&m)),
+            };
+            if !key.verify(&mac) {
+                let new_pin = {
+                    let mut s = shared.lock().unwrap();
+                    match s.pairing.as_mut() {
+                        Some(w) if w.pin == pin => {
+                            w.failures += 1;
+                            (w.failures >= MAX_PIN_FAILURES).then(|| {
+                                *w = PairingWindow {
+                                    pin: random_pin(),
+                                    failures: 0,
+                                };
+                                w.pin.clone()
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+                let reason = match new_pin {
+                    Some(p) => {
+                        let _ = events.send(ListenerEvent::NewPin(p));
+                        RejectReason::TooManyAttempts
+                    }
+                    None => RejectReason::WrongPin,
+                };
+                return Err(reject(&conn, &mut send, reason).await);
+            }
+            write_msg(&mut send, &Control::PairConfirm { mac: key.confirm() }).await?;
+            {
+                let mut s = shared.lock().unwrap();
+                s.trust.upsert(TrustedPeer {
+                    fingerprint: sender_fp,
+                    role: PeerRole::Sender,
+                    name: name.clone(),
+                    last_addr: None,
+                });
+                s.trust.save()?;
+                s.pairing = None;
+            }
+            newly_paired = true;
+            let _ = events.send(ListenerEvent::Paired {
+                name: name.clone(),
+                fingerprint: sender_fp,
+            });
+        }
+        None => {
+            let trusted = shared
+                .lock()
+                .unwrap()
+                .trust
+                .is_trusted(&sender_fp, PeerRole::Sender);
+            if !trusted {
+                return Err(reject(&conn, &mut send, RejectReason::NotPaired).await);
+            }
+        }
+    }
+    write_msg(
+        &mut send,
+        &Control::Welcome {
+            name: our_name.to_string(),
+            version: CONTROL_VERSION,
+        },
+    )
+    .await?;
+    let peer = PeerInfo {
+        name,
+        fingerprint: sender_fp,
+        addr: conn.remote_address(),
+        newly_paired,
+    };
+    Ok(Session::start(conn, None, peer, send, recv, dec))
+}

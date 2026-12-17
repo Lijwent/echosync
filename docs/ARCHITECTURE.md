@@ -130,7 +130,8 @@ integers. A 10 ms stereo frame would be 3.8 KB (raw) or 1.9 KB (PCM), larger
 than one Ethernet frame. UDP would then be fragmented, and losing any
 fragment loses the whole frame. So these modes default to **3 ms (raw,
 1168 B)** and **5 ms (PCM, 976 B)** frames, each fitting one datagram;
-`--frame-ms` overrides this, with a warning when a datagram would be fragmented.
+`--frame-ms` overrides this. Since M3, QUIC refuses datagrams that do not fit
+the path, so the sender rejects a frame size that is too large.
 The receiver follows the sender's frame size, read from each payload, and
 keeps the jitter-buffer depth constant in milliseconds.
 
@@ -177,16 +178,24 @@ just one period.
 
 ### 4.2 Control messages (reliable stream, length-prefixed frames)
 
+Implemented in M3 (`echosync-proto::control`):
+
 | Message | Direction | Purpose |
 |---|---|---|
-| `Hello { device_id, name, version, caps }` | both | Handshake and capability exchange |
-| `StreamConfig { codec, sample_rate, channels, frame_ms, bitrate }` | S → R | Describes the stream that is about to start |
-| `Start` / `Stop` / `Pause` | S → R | Stream lifecycle |
-| `Volume { gain }` / `Mute` | both | Remote volume |
-| `Report { loss_pct, jitter_ms, buffer_ms, drift_ppm }` | R → S | Feedback every second; the sender adapts the Opus bitrate and FEC |
-| `Ping { t }` / `Pong { t, t_recv }` | both | RTT measurement (and clock offset later, for multi-room) |
+| `Hello { name, version, pake }` | S → R | Opens the session. `pake` carries the first SPAKE2 message when pairing |
+| `PairChallenge { pake }` | R → S | The receiver's SPAKE2 message |
+| `PairConfirm { mac }` | both | Key confirmation, bound to both certificate fingerprints (§7) |
+| `Welcome { name, version }` | R → S | The sender is trusted; the stream may start |
+| `Reject { reason }` | R → S | `NotPaired`, `PairingClosed`, `WrongPin`, `TooManyAttempts` or `VersionMismatch`; the receiver then closes |
+| `StreamConfig { config, bitrate }` | S → R | Describes the stream that is about to start |
+| `Report { … }` | R → S | Feedback every second (§5): cumulative packets received, frames played and concealed, jitter, buffer target and level, drift ppm. The sender adapts the Opus bitrate and expected loss |
+| `Stop` | S → R | The sender ended the stream on purpose |
 
-Messages are serialized with `postcard` (serde, compact binary).
+Planned: `Volume { gain }` / `Mute` (remote volume) and `Ping` / `Pong`
+(clock offset for multi-room; RTT already comes from QUIC).
+
+Each message is a big-endian `u32` length followed by the `postcard`
+serialization (serde, compact binary); frames over 64 KB are refused.
 
 ## 5. Receiver: the hard part
 
@@ -214,12 +223,12 @@ Most of the quality comes from three receiver mechanisms.
 - `Resampler`: 6-point Lagrange interpolation, error < −70 dB up to 5 kHz, bit-exact at ratio 1.0. `--no-drift` bypasses it, keeping raw streams bit-exact at the cost of slow latency creep.
 - Measured, 2-minute runs with a skewed sender clock: +500 ppm was estimated at +509 ppm and −300 ppm at −302 ppm. The buffer stayed within ±5 ms of target, with no resets or underruns. Without correction, the +500 ppm stream's buffer grew by 50 ms.
 
-**Receiver reports (M2):** until the QUIC control stream exists (M3), the
-receiver sends a 28-byte `ReceiverReport` datagram back once a second, on the
-same UDP socket, to the address the audio comes from. It starts with
-`REPORT_MAGIC` 0xE5, while audio starts with the version byte. It carries
-cumulative counters (packets received, frames played and concealed), jitter,
-buffer target and level, and drift ppm, so a lost report loses nothing.
+**Receiver reports (M2):** once a second the receiver sends a
+`ReceiverReport`: cumulative counters (packets received, frames played and
+concealed), jitter, buffer target and level, and drift ppm. In M2 this was a
+28-byte datagram on the audio socket; since M3 it is a `Report` message on the
+reliable control stream. The counters stay cumulative, so the sender only
+works with differences.
 `echosync-core::RateAdapter` turns the deltas into smoothed loss and:
 - sets Opus `expected_loss_pct` to 1.5× the smoothed loss, capped at 25 %
 - cuts the bitrate by 15 % per report while loss > 5 %, down to `--min-bitrate` (64 kbps)
@@ -249,7 +258,7 @@ echosync/
 │   ├── echosync-proto/           # wire formats: audio header, control messages (no I/O)
 │   ├── echosync-core/            # traits AudioSource/AudioSink/Codec, jitter buffer,
 │   │                             # drift controller, sender/receiver pipelines
-│   ├── echosync-net/             # QUIC transport, pairing, mDNS discovery      (next)
+│   ├── echosync-net/             # QUIC transport, identity, pairing, mDNS discovery
 │   ├── echosync-audio/           # platform capture/playback backends (cfg per OS)
 │   ├── echosync-cli/             # `echosync send` / `echosync receive`
 │   └── echosync-ffi/             # UniFFI bindings for Android                  (later)
@@ -271,6 +280,77 @@ Rules:
 - Unpaired devices may be listed by discovery, but they cannot open a stream.
 - By default the receiver only accepts LAN-local source addresses.
 
+**Implementation (M3):** `echosync-net`.
+
+- **Transport:** `quinn` 0.11 with rustls 0.23 on the `ring` provider, TLS 1.3
+  only, ALPN `echosync/1`. aws-lc-rs would add post-quantum key exchange, but it
+  needs cmake and NASM for the MinGW cross-build, so ring is used for now.
+  - Audio packets (§4.1, unchanged) travel as QUIC **unreliable datagrams**.
+    QUIC never fragments, so a frame must fit the path's datagram size.
+    `initial_mtu` is 1280, which carries a 3 ms raw f32 frame (1168 B) from the
+    first packet; MTU discovery raises it on Ethernet. The sender refuses a
+    `--frame-ms` that does not fit, and says which one would.
+  - Datagrams are congestion-controlled. The send queue is capped at 32 KB
+    (about 80 ms of raw audio), and quinn drops the oldest datagrams past it,
+    so a congested link loses stale audio instead of building latency.
+  - Control messages travel on one bidirectional stream.
+  - Keep-alive is 1 s and the idle timeout 10 s. An intentional close reaches
+    the peer at once, because the client flushes its endpoint on drop.
+- **Synchronous API:** a global single-worker tokio runtime runs the
+  network. `Session::send_audio` calls quinn directly, without blocking.
+  Received datagrams and control messages go through std channels that the
+  audio loops poll with `try_recv_*`. The global runtime also means a runtime
+  is never dropped inside one of its own tasks.
+- **Identity:** an Ed25519 key and a self-signed certificate (`rcgen`), in
+  `identity.crt` / `identity.key` (mode 0600) under the config directory
+  (`~/.config/echosync`, `%APPDATA%\echosync`, or `$ECHOSYNC_CONFIG_DIR`).
+  Peers are known by the SHA-256 of the certificate, shown as
+  `2ec5-619c-9177-30b7`. Both sides present certificates (mutual TLS). The
+  verifiers check only the handshake signature; trust is decided afterwards,
+  by fingerprint.
+- **Trust store:** `paired.txt`, one line per peer: fingerprint, role (sender
+  or receiver), last address, name. A sender reconnects to a pinned receiver
+  without a PIN; a receiver accepts pinned senders only. `echosync devices
+  --forget` unpairs.
+- **Pairing:**
+  - The receiver opens a pairing window when no sender is paired yet, or with
+    `--pair`. It shows a 6-digit PIN, a QR code, and the same data as a link,
+    `echosync://IP:PORT?fp=<fingerprint>&pin=<PIN>`, for M4's phone app.
+  - The sender runs SPAKE2 (Ed25519 group) on the PIN.
+  - Both then exchange HMAC-SHA256 confirmations over `label ‖
+    sender_fp ‖ receiver_fp`, keyed with the SPAKE2 key.
+  - An eavesdropper learns nothing it could brute-force offline. An active
+    attacker gets one guess per connection. After 5 wrong PINs the receiver
+    picks a new PIN. A relay in the middle fails even with the right PIN,
+    because each leg sees a different certificate.
+  - The link's fingerprint is checked before pairing starts.
+  - The window closes after one successful pairing.
+- **Discovery:** the receiver advertises `_echosync._udp.local.` with
+  `mdns-sd` (TXT: `fp`, `v`, `name`), skipping loopback interfaces. A bare
+  `echosync send` browses for up to 3 s and stops early on a paired receiver.
+  It picks a paired receiver, else the only one found, else the last known
+  address of a paired receiver (for when discovery is blocked). It tries each
+  advertised address in turn. The TXT fingerprint only helps choose; TLS
+  checks the real certificate.
+- **Reconnection:** when the connection drops, the sender keeps its capture
+  running, rediscovers the receiver every second and reconnects without a PIN.
+  Each session is a new stream: sequence 0 with the marker flag, a fresh
+  encoder and rate adapter. The receiver rebuilds its jitter buffer,
+  estimator and drift controller for each new sender. A newer sender replaces
+  the current one.
+- **Tests:** `echosync-net/tests/session.rs` covers, over loopback:
+  - pairing, then a pinned reconnect
+  - a wrong PIN, a closed pairing window, and an unpaired sender
+  - a new PIN after 5 failures
+  - a fingerprint mismatch
+  - datagrams and control messages in both directions
+
+  The CLI was also run end to end on one machine with two identities. Opus
+  and raw streams through QUIC showed 0 concealed frames and an RTT of
+  0.1–0.5 ms. With 10 % simulated loss, the bitrate adapted from 192 to
+  117 kbps over the control stream. After the receiver restarted, the sender
+  reconnected within about 1 s, with no PIN and no resets.
+
 ## 8. Roadmap
 
 | Milestone | Content | Done when |
@@ -278,7 +358,7 @@ Rules:
 | **M0 – Skeleton** ✅ | Workspace, protocol, jitter buffer, PCM codec, UDP test-tone CLI | `cargo test` passes; test tone is sent and received over UDP |
 | **M1 – Desktop MVP** 🚧 | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅. Remaining: validation on Windows hardware | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
-| **M3 – Secure & discoverable** | QUIC transport, mDNS, PIN/QR pairing | Zero-config pairing between two PCs |
+| **M3 – Secure & discoverable** 🚧 | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅. Remaining: test between two real PCs | Zero-config pairing between two PCs |
 | **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |

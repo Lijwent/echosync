@@ -1,0 +1,174 @@
+//! mDNS / DNS-SD discovery: receivers advertise `_echosync._udp.local.`,
+//! senders browse for it.
+//!
+//! TXT record: `fp` = certificate fingerprint (hex), `v` = control protocol
+//! version, `name` = display name. The fingerprint lets a sender recognize a
+//! paired receiver before connecting; it is not trusted on its own, since the
+//! TLS handshake checks the real certificate.
+
+use crate::{Fingerprint, NetError};
+use echosync_proto::CONTROL_VERSION;
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+pub const SERVICE_TYPE: &str = "_echosync._udp.local.";
+
+fn mdns_err(e: mdns_sd::Error) -> NetError {
+    NetError::Discovery(e.to_string())
+}
+
+/// A running advertisement; withdrawn when dropped.
+pub struct Advertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        // Sends goodbye packets so browsers forget us at once.
+        if let Ok(rx) = self.daemon.unregister(&self.fullname) {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Keeps letters, digits and '-' (a valid DNS label).
+fn dns_label(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_matches('-');
+    if s.is_empty() {
+        "echosync".into()
+    } else {
+        s.chars().take(40).collect()
+    }
+}
+
+/// Advertises a receiver called `name`, listening on `port`, on every interface.
+pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisement, NetError> {
+    let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+    // Loopback addresses are useless to other machines.
+    daemon
+        .disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
+        .map_err(mdns_err)?;
+    let tag = &fp.to_hex()[..6];
+    // Instance and host names must be unique on the network: two machines may
+    // share a display name.
+    let instance = format!("{name} ({tag})");
+    let host = format!("{}-{tag}.local.", dns_label(name));
+    let props: HashMap<String, String> = [
+        ("fp".to_string(), fp.to_hex()),
+        ("v".to_string(), CONTROL_VERSION.to_string()),
+        ("name".to_string(), name.to_string()),
+    ]
+    .into();
+    let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, props)
+        .map_err(mdns_err)?
+        .enable_addr_auto();
+    let fullname = info.get_fullname().to_string();
+    daemon.register(info).map_err(mdns_err)?;
+    Ok(Advertisement { daemon, fullname })
+}
+
+/// A receiver found on the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovered {
+    pub name: String,
+    pub fingerprint: Option<Fingerprint>,
+    /// Best address first (private IPv4, then other IPv4, then IPv6).
+    pub addrs: Vec<SocketAddr>,
+}
+
+fn address_rank(ip: &IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(v4) if v4.is_private() => 0,
+        IpAddr::V4(v4) if v4.is_loopback() => 3,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 2,
+    }
+}
+
+/// Browses for receivers for up to `timeout`. Returns early once `done`
+/// returns true for one of them (e.g. a paired receiver was found).
+pub fn browse(
+    timeout: Duration,
+    mut done: impl FnMut(&Discovered) -> bool,
+) -> Result<Vec<Discovered>, NetError> {
+    let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+    let rx = daemon.browse(SERVICE_TYPE).map_err(mdns_err)?;
+    let deadline = Instant::now() + timeout;
+    let mut found: Vec<(String, Discovered)> = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(event) = rx.recv_timeout(left) else {
+            break;
+        };
+        match event {
+            ServiceEvent::ServiceResolved(info) => {
+                let mut ips: Vec<IpAddr> = info
+                    .addresses
+                    .iter()
+                    .map(|a| a.to_ip_addr())
+                    // Link-local IPv6 needs a scope id that SocketAddr parsing
+                    // loses; skip it.
+                    .filter(
+                        |ip| !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80),
+                    )
+                    .collect();
+                ips.sort_by_key(address_rank);
+                let d = Discovered {
+                    name: info
+                        .txt_properties
+                        .get_property_val_str("name")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| info.fullname.clone()),
+                    fingerprint: info
+                        .txt_properties
+                        .get_property_val_str("fp")
+                        .and_then(|s| s.parse().ok()),
+                    addrs: ips
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, info.port))
+                        .collect(),
+                };
+                if d.addrs.is_empty() {
+                    continue;
+                }
+                let stop = done(&d);
+                match found.iter_mut().find(|(n, _)| *n == info.fullname) {
+                    Some((_, old)) => *old = d,
+                    None => found.push((info.fullname.clone(), d)),
+                }
+                if stop {
+                    break;
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, fullname) => found.retain(|(n, _)| *n != fullname),
+            _ => {}
+        }
+    }
+    let _ = daemon.stop_browse(SERVICE_TYPE);
+    let _ = daemon.shutdown();
+    Ok(found.into_iter().map(|(_, d)| d).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(dns_label("Living Room PC"), "living-room-pc");
+        assert_eq!(dns_label("!!!"), "echosync");
+    }
+}
