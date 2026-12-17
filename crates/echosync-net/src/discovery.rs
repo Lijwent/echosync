@@ -58,9 +58,14 @@ fn dns_label(name: &str) -> String {
 /// Advertises a receiver called `name`, listening on `port`, on every interface.
 pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisement, NetError> {
     let daemon = ServiceDaemon::new().map_err(mdns_err)?;
-    // Loopback addresses are useless to other machines.
+    // Loopback addresses are useless to other machines. WSL2 also puts a
+    // non-loopback address (10.255.255.254) on `lo`, so drop it by name too.
     daemon
-        .disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
+        .disable_interface(vec![
+            IfKind::LoopbackV4,
+            IfKind::LoopbackV6,
+            IfKind::Name("lo".into()),
+        ])
         .map_err(mdns_err)?;
     let tag = &fp.to_hex()[..6];
     // Instance and host names must be unique on the network: two machines may
