@@ -874,9 +874,14 @@ fn receive(args: &[String]) -> Result<()> {
             if short
                 && stream
                     .last_underrun
-                    .is_some_and(|t| t.elapsed() < STRETCH_AFTER_UNDERRUN)
+                    .is_some_and(|t| (STRETCH_SETTLE..STRETCH_AFTER_UNDERRUN).contains(&t.elapsed()))
                 && stream.playing
                 && stream.jitter.depth() > 0
+                // The smoothed level lags by a second: after a delay spike,
+                // the late burst refills the buffer at once while the average
+                // still looks short. Stretching then would overfill it.
+                && frame * stream.jitter.depth() as u32 + out.queued() + frame / 2
+                    < stream.drift.target()
                 && stream.last_stretch.elapsed() >= STRETCH_INTERVAL
             {
                 stream.codec.conceal(stream.frame_len, &mut pcm)?;
@@ -1052,6 +1057,10 @@ const STRETCH_INTERVAL: Duration = Duration::from_millis(50);
 /// Stretching only follows an underrun: a target that rose with no audio
 /// running out is left to drift correction, which is inaudible.
 const STRETCH_AFTER_UNDERRUN: Duration = Duration::from_secs(2);
+/// Nor right after one: in a delay spike, holding the timeline already adds
+/// the spike's length, and the late packets then arrive in a burst. Stretching
+/// before the burst lands would overfill the buffer.
+const STRETCH_SETTLE: Duration = Duration::from_millis(250);
 
 /// Writes one decoded frame to the output, resampled for drift if enabled.
 fn write_frame(

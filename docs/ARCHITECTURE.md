@@ -206,7 +206,7 @@ Most of the quality comes from three receiver mechanisms.
    - Target depth = one frame plus the larger of the average jitter margin and the recent **peak packet lateness**, between 20 and 200 ms. It grows at once after a delay spike, holds for a minute, then shrinks over the next few.
    - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or extends the waveform by one pitch period (raw/PCM).
    - When the buffer is **empty** (the sender stalled, or a Wi‑Fi burst is late), the frame is concealed the same way and the timeline moves on: if the frame arrives afterwards, it is dropped as late. A stall therefore costs a few concealed frames and leaves no extra latency. Two alternatives were worse. Refilling the buffer with silence is an audible gap. Stretching (concealing without moving on) adds latency at each stall; the drift controller learned it as clock drift and saturated at ±2000 ppm. Only after `2 × target + 2` empty frames in a row does playout stop and rebuffer.
-   - **Raising the level to a new target.** The target can rise well after playout starts, for example from 20 to 72 ms once a bursty sender shows up (Linux system capture with a 2048-sample PipeWire quantum delivers 34–42 ms bursts). Drift correction alone adds only 2 ms per second, so the buffer used to stay short for 25 s. In the first ~12 s of that time it ran dry hundreds of times, dropping each late packet, which sounded very bad; drift showed −2000 ppm for longer. Now, while the controller's smoothed level is more than half a frame below target, (a) an empty buffer holds the timeline: it conceals and waits for the late frame instead of dropping it, and (b) within 2 s of an underrun, the receiver inserts one concealed frame at most every 50 ms (`stretched=` in the status line). The level reaches target within about a second and ends within half a frame of it, so drift stays near zero. Both only apply *while short*, which keeps the earlier problem away: a stall with the level already at target still conceals and moves on. Stretching also waits for an underrun: a target that rose without the buffer running dry (one scheduling hiccup) is left to drift correction, which is inaudible, rather than patched with concealed frames. Reproduced on the Ubuntu VM over loopback, Opus, 15 s clip: before, 417 underruns, segmental SNR 6–10 dB, 118 glitches in `compare`, drift −2000 ppm throughout; after, 8 underruns, 5 stretches, SNR 25–26 dB, no glitches, drift within ±150 ppm from the first second at the new target.
+   - **Raising the level to a new target.** The target can rise well after playout starts, for example from 20 to 72 ms once a bursty sender shows up (Linux system capture with a 2048-sample PipeWire quantum delivers 34–42 ms bursts). Drift correction alone adds only 2 ms per second, so the buffer used to stay short for 25 s. In the first ~12 s of that time it ran dry hundreds of times, dropping each late packet, which sounded very bad; drift showed −2000 ppm for longer. Now, while the controller's smoothed level is more than half a frame below target, (a) an empty buffer holds the timeline: it conceals and waits for the late frame instead of dropping it, and (b) between 250 ms and 2 s after an underrun, if the buffer's instantaneous level is short too, the receiver inserts one concealed frame at most every 50 ms (`stretched=` in the status line). Both extra checks come from tests over a real network (§7): in a delay spike, holding already adds the spike's length and the late packets then land in one burst, while the 1 s smoothed level still looks short; stretching then overfilled the buffer. The level reaches target within about a second and ends within half a frame of it, so drift stays near zero. Both only apply *while short*, which keeps the earlier problem away: a stall with the level already at target still conceals and moves on. Stretching also waits for an underrun: a target that rose without the buffer running dry (one scheduling hiccup) is left to drift correction, which is inaudible, rather than patched with concealed frames. Reproduced on the Ubuntu VM over loopback, Opus, 15 s clip: before, 417 underruns, segmental SNR 6–10 dB, 118 glitches in `compare`, drift −2000 ppm throughout; after, 8 underruns, 5 stretches, SNR 25–26 dB, no glitches, drift within ±150 ppm from the first second at the new target.
 2. **Clock drift compensation**
    - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
    - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
@@ -463,6 +463,23 @@ Rules:
   audio fails from an SSH session.) Both VMs run on the same host, so these
   RTT and jitter figures are best case; real Wi‑Fi and Ethernet numbers are
   still to be measured (M2's 1-hour Wi‑Fi test).
+- **Across a real network (2026-12-17):** a third Ubuntu VM on another
+  machine on the same LAN, reached through its host's port forward
+  (192.168.1.126:47000 → VM). RTT 4–10 ms; jitter 1–2 ms, but every minute
+  or two packets arrive 25–145 ms late at once. Results, 15 s test clip
+  checked with `compare`:
+  - Ubuntu → remote, Opus: SNR 25–26 dB, 1–6 glitches per run (the first
+    spike above the 20 ms starting buffer). Raw: SNR 42–56 dB.
+  - Windows → remote: Opus SNR 25 dB, one 80 ms dropout at a 30 ms spike;
+    raw SNR 47–54 dB, no glitches.
+  - 5-minute Opus soak: 8 underruns, no rebuffers, at spikes of 84 and
+    128 ms; the target followed them (to 137 ms) and back down. These runs
+    found that stretching on a smoothed level overfilled the buffer after a
+    spike (40 ms over target, drift at +2000 ppm for ~20 s); with the
+    instantaneous-level check and the 250 ms settle delay, drift exceeded
+    ±1500 ppm for 5 s out of 300.
+
+  The remote VM's UFW firewall had to allow UDP 47000 (`ufw allow 47000/udp`).
 - **Firewall:** the receiver needs inbound UDP on its port (47000). Windows
   already allows inbound mDNS (built-in "mDNS (UDP-In)" rule), so discovery
   works without a rule, but QUIC does not. Windows prompts "allow this app"
