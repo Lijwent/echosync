@@ -375,7 +375,13 @@ Rules:
   reconnect without a PIN. Rerun after the send-queue change: Opus and raw
   f32 to the Windows VM, and Windows loopback capture of a system sound to
   Ubuntu (peak 0.35 at the receiver), all with 0 concealed frames, 0 device
-  underruns, and the link stats at `lost=0 congestion=0 unsent=1`. Run from
+  underruns, and the link stats at `lost=0 congestion=0 unsent=1`. By ear,
+  the Opus tone had a few faint glitches on the Windows VM. Recorded and
+  checked per 5 ms window (amplitude, phase, residual), they were absent from
+  the receiver's own output (`--output wav:FILE`) over the same VM network,
+  and from Windows' mix of the output device (loopback capture while
+  playing), so they most likely come from the Hyper-V session's audio
+  redirection to the host rather than from echosync. Run from
   the Windows desktop session, WASAPI
   loopback captured and WASAPI playback played with 0 device underruns. (The
   VM has no sound card: its audio device is the Hyper-V Enhanced Session's
