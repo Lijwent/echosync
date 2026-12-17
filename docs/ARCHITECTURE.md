@@ -194,7 +194,7 @@ Most of the quality comes from three receiver mechanisms.
 
 1. **Adaptive jitter buffer**
    - Orders packets by sequence number and drops duplicates and late packets.
-   - Target depth = `max(min_latency, k × measured_jitter)`, between about 20 and 200 ms. It grows quickly when jitter rises and shrinks slowly when it falls.
+   - Target depth = one frame plus the larger of the average jitter margin and the recent **peak packet lateness**, between 20 and 200 ms. It grows at once after a delay spike, holds for a minute, then shrinks over the next few.
    - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or extends the waveform by one pitch period (raw/PCM).
    - When the buffer is **empty** (the sender stalled, or a Wi‑Fi burst is late), the frame is concealed the same way and the timeline moves on: if the frame arrives afterwards, it is dropped as late. A stall therefore costs a few concealed frames and leaves no extra latency. Two alternatives were worse. Refilling the buffer with silence is an audible gap. Stretching (concealing without moving on) adds latency at each stall; the drift controller learned it as clock drift and saturated at ±2000 ppm. Only after `2 × target + 2` empty frames in a row does playout stop and rebuffer.
 2. **Clock drift compensation**
@@ -205,7 +205,11 @@ Most of the quality comes from three receiver mechanisms.
    - Decoding and resampling run on a separate high-priority thread (MMCSS "Pro Audio" on Windows, `SCHED_FIFO`/rtkit on Linux, `AudioAttributes` performance mode on Android).
 
 **Implementation (M2, in progress):** `echosync-core::drift`.
-- `JitterEstimator`: RFC 3550 interarrival jitter, plus a peak that rises at once and decays over about 10 s. The target is one frame plus 4× peak jitter, clamped to `--min-buffer-ms`/`--max-buffer-ms` (20–200 ms). `--buffer-ms N` fixes the target instead.
+- `JitterEstimator` tracks two things:
+  - RFC 3550 interarrival jitter, with a peak that rises at once and decays over about 10 s.
+  - **Peak lateness**: how much later than the fastest recent packet each packet arrives (transit time minus a running minimum, which may creep up 1000 ppm to follow a slow sender clock). Reordered packets count too, since they are often the late ones. The peak is held for 60 s, and a spike of at least 75 % of it restarts the hold; then it decays with a 60 s time constant.
+
+  The target is one frame plus the larger of 4× peak jitter and the peak lateness, clamped to `--min-buffer-ms`/`--max-buffer-ms` (20–200 ms). `--buffer-ms N` fixes the target instead. The lateness term was added after the first Windows → Linux LAN test: average jitter was 1–2 ms, but about every 30 s a few packets arrived ~35 ms late. The average barely moved, so the 21 ms buffer ran dry each time (0.5 % of frames concealed). Now the first spike raises the target to ~45 ms and the following ones are covered. The playout simulation (`echosync-core/tests/playout_sim.rs`) checks this, along with clock skew and sender stalls.
 - `DriftController`: a PI controller (KP 0.09, KI 0.0025, damping ≈ 0.9, settles in ≈ 90 s, ±2000 ppm at most) on the **total** buffered audio (jitter buffer + device queue). The total moves smoothly, while each part jumps by whole frames.
 - `Resampler`: 6-point Lagrange interpolation, error < −70 dB up to 5 kHz, bit-exact at ratio 1.0. `--no-drift` bypasses it, keeping raw streams bit-exact at the cost of slow latency creep.
 - Measured, 2-minute runs with a skewed sender clock: +500 ppm was estimated at +509 ppm and −300 ppm at −302 ppm. The buffer stayed within ±5 ms of target, with no resets or underruns. Without correction, the +500 ppm stream's buffer grew by 50 ms.

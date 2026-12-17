@@ -522,7 +522,7 @@ fn receive(args: &[String]) -> Result<()> {
                 "rx={} ({:.0}kbps) played={} concealed={} underrun={} rebuffer={} late={} dup={} \
                  resets={} depth={} \
                  bad={decode_errors} | out: queued={}ms device-underrun={}ms peak={:.2} \
-                 | buffer: target={}ms level={}ms jitter={:.1}ms drift={:+.0}ppm",
+                 | buffer: target={}ms level={}ms jitter={:.1}ms spike={:.0}ms drift={:+.0}ppm",
                 s.received,
                 rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
                 s.played,
@@ -539,6 +539,7 @@ fn receive(args: &[String]) -> Result<()> {
                 buffer_target.as_millis(),
                 level.saturating_sub(queue_target).as_millis(),
                 estimator.jitter().as_secs_f64() * 1e3,
+                estimator.delay_peak().as_secs_f64() * 1e3,
                 drift.ppm()
             );
             if let Some(peer) = peer {

@@ -20,6 +20,16 @@ pub struct JitterEstimator {
     /// Peak jitter seen recently; decays slowly so the target shrinks slowly.
     peak: f64,
     last: Option<(Duration, u64)>,
+    /// Lowest recent transit time (arrival − media time, arbitrary offset):
+    /// the delay of a packet that was not held up anywhere.
+    baseline: Option<f64>,
+    /// Peak of how late packets arrived relative to `baseline`: held for
+    /// [`Self::DELAY_HOLD_S`], then decaying with [`Self::DELAY_DECAY_S`].
+    /// Unlike the smoothed jitter, it catches rare spikes, which are what
+    /// make packets miss their playout time.
+    delay_peak: f64,
+    /// Media time since `delay_peak` was last raised, in seconds.
+    delay_peak_age: f64,
 }
 
 impl JitterEstimator {
@@ -29,25 +39,63 @@ impl JitterEstimator {
             jitter: 0.0,
             peak: 0.0,
             last: None,
+            baseline: None,
+            delay_peak: 0.0,
+            delay_peak_age: 0.0,
         }
     }
+
+    /// After a spike the buffer keeps covering it for a minute, then shrinks
+    /// back over the next few: spikes that recur every minute or so stay
+    /// covered, and a one-off costs latency only for a while.
+    const DELAY_HOLD_S: f64 = 60.0;
+    const DELAY_DECAY_S: f64 = 60.0;
+    /// How fast the baseline may rise, to follow a sender clock slower than
+    /// ours (1000 ppm, above any real clock skew).
+    const BASELINE_CREEP: f64 = 1e-3;
 
     /// Records a packet: `arrival` on the receiver's clock, `timestamp` in
     /// samples from its header.
     pub fn on_packet(&mut self, arrival: Duration, timestamp: u64) {
-        if let Some((prev_arrival, prev_ts)) = self.last {
-            let d_arrival = arrival.as_secs_f64() - prev_arrival.as_secs_f64();
-            let d_media = (timestamp as f64 - prev_ts as f64) / self.sample_rate;
-            // Reordered or restarted streams: skip, do not poison the estimate.
-            if d_media > 0.0 && d_media < 1.0 {
-                let d = (d_arrival - d_media).abs();
-                self.jitter += (d - self.jitter) / 16.0;
-                // Grow at once, decay with a ~10 s time constant at 100 pkt/s.
-                self.peak = self.jitter.max(self.peak * 0.999);
-            }
-        }
-        if self.last.is_none_or(|(_, ts)| timestamp > ts) {
+        let transit = arrival.as_secs_f64() - timestamp as f64 / self.sample_rate;
+        let Some((prev_arrival, prev_ts)) = self.last else {
             self.last = Some((arrival, timestamp));
+            self.baseline = Some(transit);
+            return;
+        };
+        let d_media = (timestamp as f64 - prev_ts as f64) / self.sample_rate;
+        if d_media.abs() >= 1.0 {
+            // Restarted stream: start over rather than poison the estimates.
+            self.last = Some((arrival, timestamp));
+            self.baseline = Some(transit);
+            return;
+        }
+        // Media time moved forward: decay the estimates and let the baseline
+        // creep up. A reordered packet (d_media <= 0) moves nothing forward,
+        // but its lateness still counts: it is often the late one.
+        let advance = d_media.max(0.0);
+        if d_media > 0.0 {
+            let d_arrival = arrival.as_secs_f64() - prev_arrival.as_secs_f64();
+            let d = (d_arrival - d_media).abs();
+            self.jitter += (d - self.jitter) / 16.0;
+            // Grow at once, decay with a ~10 s time constant at 100 pkt/s.
+            self.peak = self.jitter.max(self.peak * 0.999);
+            self.last = Some((arrival, timestamp));
+        }
+        let baseline = self
+            .baseline
+            .map_or(transit, |b| transit.min(b + Self::BASELINE_CREEP * advance));
+        self.baseline = Some(baseline);
+        let late = transit - baseline;
+        self.delay_peak_age += advance;
+        if self.delay_peak_age > Self::DELAY_HOLD_S {
+            self.delay_peak *= (-advance / Self::DELAY_DECAY_S).exp();
+        }
+        // A spike of about the same size as the peak restarts the hold: it
+        // shows the peak is still current, even if not exceeded.
+        if late >= 0.75 * self.delay_peak {
+            self.delay_peak = self.delay_peak.max(late);
+            self.delay_peak_age = 0.0;
         }
     }
 
@@ -55,10 +103,16 @@ impl JitterEstimator {
         Duration::from_secs_f64(self.jitter)
     }
 
-    /// Buffer level to aim for: one frame plus a margin of 4× peak jitter,
-    /// clamped to `[min, max]`.
+    /// Recent peak lateness of packets (see `delay_peak`).
+    pub fn delay_peak(&self) -> Duration {
+        Duration::from_secs_f64(self.delay_peak)
+    }
+
+    /// Buffer level to aim for: one frame plus the larger of 4× peak jitter
+    /// and the recent peak lateness, clamped to `[min, max]`.
     pub fn target(&self, frame: Duration, min: Duration, max: Duration) -> Duration {
-        (frame + Duration::from_secs_f64(4.0 * self.peak)).clamp(min, max)
+        let margin = (4.0 * self.peak).max(self.delay_peak);
+        (frame + Duration::from_secs_f64(margin)).clamp(min, max)
     }
 }
 
@@ -353,6 +407,33 @@ mod tests {
             "correction {:.1} ppm",
             ctl.ppm()
         );
+    }
+
+    #[test]
+    fn rare_delay_spike_raises_the_target_for_minutes() {
+        let frame = Duration::from_millis(10);
+        let (min, max) = (Duration::from_millis(20), Duration::from_millis(200));
+        let mut est = JitterEstimator::new(48_000);
+        // 10 ms packets, 1 ms of noise, one packet 35 ms late at t = 10 s,
+        // and a sender clock 300 ppm slow (transit time grows).
+        let target_at = |est: &mut JitterEstimator, from: u64, to: u64| {
+            for k in from..to {
+                let noise = (k * 7919 % 11) as f64 * 1e-4;
+                let spike = if k == 1000 { 0.035 } else { 0.0 };
+                let t = k as f64 * 0.010 * (1.0 + 300e-6) + noise + spike;
+                est.on_packet(Duration::from_secs_f64(t), k * 480);
+            }
+            est.target(frame, min, max)
+        };
+        assert!(target_at(&mut est, 0, 1000) <= Duration::from_millis(22));
+        let after_spike = target_at(&mut est, 1000, 1001);
+        assert!(after_spike >= Duration::from_millis(44), "{after_spike:?}");
+        // Still covered a minute later...
+        let minute = target_at(&mut est, 1001, 6900);
+        assert!(minute >= Duration::from_millis(44), "{minute:?}");
+        // ...and back down after ten.
+        let later = target_at(&mut est, 7000, 61_000);
+        assert!(later <= Duration::from_millis(22), "{later:?}");
     }
 
     #[test]
