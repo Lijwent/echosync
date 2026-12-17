@@ -220,6 +220,21 @@ Most of the quality comes from three receiver mechanisms.
 
   The target is one frame plus the larger of 4× peak jitter and the peak lateness, clamped to `--min-buffer-ms`/`--max-buffer-ms` (20–200 ms). `--buffer-ms N` fixes the target instead. The lateness term was added after the first Windows → Linux LAN test: average jitter was 1–2 ms, but about every 30 s a few packets arrived ~35 ms late. The average barely moved, so the 21 ms buffer ran dry each time (0.5 % of frames concealed). Now the first spike raises the target to ~45 ms and the following ones are covered. The playout simulation (`echosync-core/tests/playout_sim.rs`) checks this, along with clock skew and sender stalls.
 - `DriftController`: a PI controller (KP 0.09, KI 0.0025, damping ≈ 0.9, settles in ≈ 90 s, ±2000 ppm at most) on the **total** buffered audio (jitter buffer + device queue). The total moves smoothly, while each part jumps by whole frames.
+- **Playout start:** the jitter buffer starts at its target in frames, but
+  the controller holds the *average* total (jitter buffer + device queue),
+  and that average depends on when packets arrive (or a burst) and on when
+  the device drains its queue. Left alone, the buffer started 10 ms short
+  on average with Opus, and the controller played up to 900 ppm slow for
+  10+ s to fill it. Now, at the first frame, nothing of the stream has
+  been heard yet, so the receiver sets the level outright: it predicts
+  the average from the current depth, the phase of the last arrival
+  (`depth + ½ + phase` frames), the device queue, and the device's drain
+  period (measured from the queue's drops) and the time since its last
+  drain, then puts silence in front of the first frame if short or drops
+  the stream's first samples if over. Measured: within −2 to +0.5 ms of
+  the target, the controller under ±250 ppm after 1 s instead of about
+  −900 ppm, and −55 to +64 ppm average drift over 15 s by `compare`
+  (+795 before), also with WASAPI output on the Windows VM.
 - `Resampler`: 6-point Lagrange interpolation, error < −70 dB up to 5 kHz, bit-exact at ratio 1.0. `--no-drift` bypasses it, keeping raw streams bit-exact at the cost of slow latency creep.
 - Measured, 2-minute runs with a skewed sender clock: +500 ppm was estimated at +509 ppm and −300 ppm at −302 ppm. The buffer stayed within ±5 ms of target, with no resets or underruns. Without correction, the +500 ppm stream's buffer grew by 50 ms.
 
@@ -261,7 +276,7 @@ WAV file (`--source file:WAV`, paced like the tone, so runs repeat), and
 - **Comparison:** the output is resampled along the alignment (Lanczos,
   a = 8), or copied when the offset is a whole number of samples, which also
   gives a bit-exactness check. Per channel and 10 ms window: a **dropout**
-  or **distortion** when the error is above −10 dB of the window's energy
+  or **distortion** when the error is above −6 dB of the window's energy (Opus's own noise in a quiet passage reaches about −12 dB)
   (or a quarter of a louder neighbour's, so that a codec's pre-echo before
   an attack does not count), and **noise in silence** when the output
   exceeds −40 dBFS where the reference is silent for ±20 ms. Neighbouring
@@ -289,10 +304,11 @@ spectral distance, no glitches, both on loopback and from the Ubuntu VM
 (clip played with `pw-play`, captured from the system output) to the
 Windows VM. A raw loopback run was bit-exact except for one packet that
 arrived late (`underrun=1 late=1`), which `compare` located to the
-millisecond. The runs also show that playback starts with the buffer at
-about half its target (10 of 20 ms): the drift controller then plays
+millisecond. The runs also showed that playback started with the buffer
+at about half its target (10 of 20 ms): the drift controller then played
 600–900 ppm slow for the first ten seconds or so to fill it, inaudibly
-(about 1.5 cents) but with less jitter margin until then.
+(about 1.5 cents) but with less jitter margin until then. Fixed by
+setting the level at playout start (below).
 
 ### Latency budget (LAN, Opus, 10 ms frames)
 

@@ -151,8 +151,10 @@ pub struct Comparison {
 
 /// Silence threshold: windows quieter than this (RMS, dBFS) are "silent".
 const SILENT_DB: f64 = -50.0;
-/// Error relative to the signal beyond which a window is a glitch.
-const DISTORTION_DB: f64 = -10.0;
+/// Error relative to the signal beyond which a window is a glitch. Dropouts
+/// and concealment come out near 0 dB; Opus's own noise in a quiet passage
+/// reaches about −12 dB, so the margin is narrow below −10 dB.
+const DISTORTION_DB: f64 = -6.0;
 /// Output level in a silent stretch beyond which it is a glitch.
 const NOISE_DB: f64 = -40.0;
 /// Offset changes larger than this between blocks are timing jumps.

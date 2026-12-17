@@ -120,9 +120,10 @@ fn opus_is_clean() {
         assert!(q.seg_snr_db > 15.0, "{q:?}");
         assert!(q.spectral_distance_db < 3.0, "{q:?}");
     }
-    // The receiver's drift controller fills its buffer by playing slightly
-    // slow at first; it stays within its ±2000 ppm range.
-    assert!(r.cmp.drift_ppm.abs() < 2000.0, "{}", r.cmp.drift_ppm);
+    // Playout starts with the buffer at its target, so the drift controller
+    // has almost nothing to correct (it used to play ~800 ppm slow for many
+    // seconds to fill a buffer that started half full).
+    assert!(r.cmp.drift_ppm.abs() < 400.0, "{}", r.cmp.drift_ppm);
 }
 
 #[test]

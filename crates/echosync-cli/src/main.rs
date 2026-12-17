@@ -560,6 +560,7 @@ struct Stream {
     highest_seq: Option<u32>,
     playing: bool,
     started: Instant,
+    last_arrival: Instant,
 }
 
 impl Stream {
@@ -579,6 +580,7 @@ impl Stream {
             highest_seq: None,
             playing: false,
             started: Instant::now(),
+            last_arrival: Instant::now(),
         })
     }
 
@@ -595,6 +597,7 @@ impl Stream {
         let Ok(kind) = h.codec() else { return };
         self.estimator
             .on_packet(self.started.elapsed(), h.timestamp);
+        self.last_arrival = Instant::now();
         if kind != self.codec.kind() {
             match new_codec(kind, cfg, Default::default()) {
                 Ok(c) => {
@@ -740,6 +743,12 @@ fn receive(args: &[String]) -> Result<()> {
     let mut resampler = Resampler::new(cfg.channels);
     let mut resampled = Vec::with_capacity(stream.frame_len * 2);
     let mut last_tick = Instant::now();
+    // How the device takes audio from its queue: in chunks of about
+    // `device_period` (seconds), the last one at `last_drain`. Measured from
+    // the drops of the queue between iterations.
+    let mut device_period = 0.0f64;
+    let mut last_drain = Instant::now();
+    let mut queue_after_pull = Duration::ZERO;
     let mut rx_bytes = 0usize;
     let mut pcm = Vec::with_capacity(stream.frame_len);
     let mut peak = 0.0f32;
@@ -827,6 +836,12 @@ fn receive(args: &[String]) -> Result<()> {
         if drift_enabled && stream.playing {
             stream.drift.update(level, now - last_tick);
         }
+        let queued_now = out.queued();
+        if queued_now + Duration::from_micros(500) < queue_after_pull {
+            let drop = (queue_after_pull - queued_now).as_secs_f64();
+            device_period += 0.2 * (drop - device_period);
+            last_drain = now;
+        }
         last_tick = now;
 
         // The device clock paces playout: pull one frame from the jitter
@@ -840,7 +855,51 @@ fn receive(args: &[String]) -> Result<()> {
                 &mut stream.decode_errors,
                 &mut pcm,
             )?;
+            let starting = kind != Next::Buffering && !stream.playing;
             stream.playing = kind != Next::Buffering;
+            if starting {
+                // Playout (re)starts. Left alone, the buffered audio would
+                // start up to a frame or more off the drift controller's
+                // target (packets arrive at their own phase, or in a burst),
+                // and the controller would play slow or fast for many seconds
+                // to fix it. Nothing of this stream has been heard yet, so set
+                // it now: silence in front of the first frame if short, the
+                // stream's first samples dropped if over.
+                //
+                // The target is for the controller's *average* level, which
+                // from here changes only by arrivals (+1 frame) and device
+                // drains (−1 period). Playout starts right after a drain, so
+                // drains will average half a period behind; arrivals average
+                // ahead by how much of a frame interval has passed since the
+                // last packet, minus half.
+                let frame = frame_duration(&cfg, stream.frame_len).as_secs_f64();
+                let phase = (stream.last_arrival.elapsed().as_secs_f64() / frame).min(1.0);
+                let since_drain = last_drain.elapsed().as_secs_f64().min(device_period);
+                let expected = frame * (stream.jitter.depth() as f64 + 0.5 + phase)
+                    + out.queued().as_secs_f64()
+                    + device_period / 2.0
+                    - since_drain;
+                let goal = (stream.buffer_target + queue_target).as_secs_f64();
+                let samples =
+                    |secs: f64| (secs * cfg.sample_rate as f64) as usize * cfg.channels as usize;
+                if expected < goal {
+                    pcm.splice(0..0, std::iter::repeat_n(0.0, samples(goal - expected)));
+                } else {
+                    let mut surplus = samples(expected - goal);
+                    while surplus >= pcm.len() && stream.jitter.depth() > 0 {
+                        surplus -= pcm.len();
+                        pcm.clear();
+                        next_frame(
+                            &mut stream.jitter,
+                            stream.codec.as_mut(),
+                            stream.frame_len,
+                            &mut stream.decode_errors,
+                            &mut pcm,
+                        )?;
+                    }
+                    pcm.drain(..surplus.min(pcm.len()));
+                }
+            }
             if kind == Next::Underrun {
                 // Ran dry: the frame was concealed; stop the drift
                 // controller from draining harder.
@@ -855,6 +914,8 @@ fn receive(args: &[String]) -> Result<()> {
                 out.write(&pcm)?;
             }
         }
+
+        queue_after_pull = out.queued();
 
         if last_report.elapsed() >= Duration::from_secs(1) {
             if let Some(sess) = &session {
