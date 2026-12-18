@@ -9,7 +9,8 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
   click opens the window. Closing the window keeps the app in the tray.
 - **Window:** the pairing code (a QR code for the phone app to scan) and a
   PIN field when a receiver is not paired yet; the receiving side's PIN and
-  code; paired devices (forget); live stats; an activity log.
+  code; the output to capture from and the one to play to; paired devices
+  (forget); live stats; an activity log.
 - **Settings:** `desktop.json` in the config directory, next to
   `paired.txt` (`ECHOSYNC_CONFIG_DIR` moves both).
 - `--minimized` starts in the tray without the window (for autostart).

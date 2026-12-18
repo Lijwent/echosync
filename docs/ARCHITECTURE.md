@@ -642,7 +642,33 @@ away. In order:
    useless to a phone; it worked here only because the sender was given
    the forwarded address.
 3. **Device picker:** capture from a chosen output (already in the CLI:
-   `--device`), play to a chosen output.
+   `--device`), play to a chosen output. ✅ `echosync_audio::list_outputs`
+   lists the outputs: WASAPI render endpoints by friendly name on Windows,
+   PipeWire `Audio/Sink` nodes on Linux (id `node.name`, shown by
+   `node.description`). `echosync outputs` prints them. The window has
+   "From" (send card) and "Play to" (receive card), saved in
+   `desktop.json`; an output that is gone stays listed as "not
+   connected". Changing one restarts the running sender or receiver. The
+   new receiver could not bind its port: dropping a `Listener` closed the
+   QUIC endpoint without waiting, and the socket stayed bound until the
+   connection drained (`os error 10048` on Windows). Dropping it now waits
+   for the endpoint to go idle (at most 1 s). Checked on the Windows VM's
+   desktop session: receiving from a CLI sender, three output switches
+   mid-stream, each followed by a reconnect within a few seconds; sending
+   from "Remote Audio" to a CLI receiver, 0 concealed, 0 underruns, and a
+   switch back to the default output mid-stream resumed the stream.
+   The receiver's device queue is now at least one measured device period
+   plus 5 ms (period counted up to 100 ms). On the Ubuntu VM's dummy sink
+   (1024-frame pulls), a CLI receiver playing a 15 s tone from Windows:
+   the queue settled at 26–33 ms, the buffer level tracked its target
+   (e.g. 23/22 ms), drift stayed within ±460 ppm, and the device's
+   underrun total stayed at its 16 ms from startup (it grew ~5 ms/s
+   before). One underrun, at a jitter spike.
+   On that VM, `switching_modes_moves_the_buffer_quickly` (receiver
+   tests) failed 6 runs out of 6, at a different check each time, with
+   the previous commit too. Its sender paces frames with sleeps, and a
+   10 ms sleep there overshot by ~6 ms (median) and by up to 530 ms; no
+   steal time is reported. The test passes on the Windows VM.
 4. **Per-app capture:** Windows process loopback
    (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, Windows 10 2004+,
    include or exclude a process tree); PipeWire: an "EchoSync" virtual sink

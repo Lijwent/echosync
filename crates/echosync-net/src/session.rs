@@ -645,8 +645,19 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.endpoint
             .close(CLOSE_NORMAL.into(), b"receiver stopped");
+        // The socket stays bound until the closed connections have drained.
+        // Wait for that, so a receiver started right after this one (the
+        // desktop app switching outputs) can bind the same port.
+        if tokio::runtime::Handle::try_current().is_err() {
+            rt().block_on(async {
+                let _ = timeout(LISTENER_DRAIN, self.endpoint.wait_idle()).await;
+            });
+        }
     }
 }
+
+/// How long dropping a [`Listener`] waits for its connections to drain.
+const LISTENER_DRAIN: Duration = Duration::from_secs(1);
 
 /// Starts a receiver endpoint. Paired senders are checked against `trust`;
 /// newly paired ones are added to it and saved.

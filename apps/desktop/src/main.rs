@@ -174,6 +174,30 @@ fn set_receive_on_start(app: AppHandle, on: bool) {
     save_settings(&app, |s| s.receive_on_start = on);
 }
 
+/// The audio outputs, for "Capture from" and "Play to".
+#[tauri::command]
+fn list_outputs() -> Result<Vec<Value>, String> {
+    let list = echosync_audio::list_outputs().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|d| serde_json::json!({ "id": d.id, "name": d.name }))
+        .collect())
+}
+
+/// Sends the sound of this output (`None`: the default one).
+#[tauri::command]
+fn set_capture_device(app: AppHandle, id: Option<String>) {
+    save_settings(&app, |s| s.capture_device = id.filter(|i| !i.is_empty()));
+    sending::restart(&app);
+}
+
+/// Plays received audio on this output (`None`: the default one).
+#[tauri::command]
+fn set_playback_device(app: AppHandle, id: Option<String>) {
+    save_settings(&app, |s| s.playback_device = id.filter(|i| !i.is_empty()));
+    receiving::restart(&app);
+}
+
 #[tauri::command]
 fn open_pairing(app: AppHandle) {
     receiving::open_pairing(&app);
@@ -248,6 +272,9 @@ fn main() {
             start_receiving,
             stop_receiving,
             set_receive_on_start,
+            list_outputs,
+            set_capture_device,
+            set_playback_device,
             open_pairing,
             accept_invite,
             forget,

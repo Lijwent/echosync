@@ -19,6 +19,7 @@
 //!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
+//!   echosync outputs
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
 //!   echosync compare <ref.wav> <out.wav> [--max-glitches N]
 //!   echosync compare --tone 440 <out.wav> [--max-glitches N]
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Some("receive") => receive(&args[1..]),
         Some("discover") => remote::discover(&args[1..]),
         Some("devices") => remote::devices(&args[1..]),
+        Some("outputs") => outputs(),
         Some("capture") => capture(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
         Some("testsignal") => compare::testsignal(&args[1..]),
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
                  [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
+                 echosync outputs\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
                  echosync compare REF.wav OUT.wav [--max-glitches N] [--verbose]\n  \
                  echosync compare --tone HZ OUT.wav [--max-glitches N]\n  \
@@ -453,6 +456,23 @@ fn receive(args: &[String]) -> Result<()> {
             "wrote {} s of output to {path}",
             samples.len() / cfg.channels as usize / cfg.sample_rate as usize
         );
+    }
+    Ok(())
+}
+
+/// `echosync outputs`: the audio outputs `--device` can name (to capture
+/// with `send`, or to play to with `receive`).
+fn outputs() -> Result<()> {
+    let list = echosync_audio::list_outputs()?;
+    if list.is_empty() {
+        println!("no audio outputs");
+    }
+    for d in list {
+        if d.id == d.name {
+            println!("  {}", d.name);
+        } else {
+            println!("  {:<40} --device {}", d.name, d.id);
+        }
     }
     Ok(())
 }

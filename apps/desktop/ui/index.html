@@ -32,6 +32,10 @@
       <span>Send to</span>
       <select id="target"></select>
     </label>
+    <label class="field">
+      <span>From</span>
+      <select id="capture-device" class="outputs"></select>
+    </label>
     <div class="field">
       <span>Mode</span>
       <div class="segmented" role="radiogroup" aria-label="Mode">
@@ -72,6 +76,10 @@
         <span></span>
       </label>
     </div>
+    <label class="field">
+      <span>Play to</span>
+      <select id="playback-device" class="outputs"></select>
+    </label>
     <p class="status" id="receive-status">Off</p>
     <dl class="stats" id="receive-stats" hidden></dl>
     <div class="pairing" id="receive-pairing" hidden>

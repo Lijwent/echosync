@@ -1,5 +1,5 @@
 //! Receiving on this PC: runs `echosync_receiver::run` on a thread, playing
-//! to the default output, and turns its events into messages for the window.
+//! to the chosen output, and turns its events into messages for the window.
 
 use crate::sending::changed;
 use crate::state::{App, ReceiverRun};
@@ -9,8 +9,13 @@ use echosync_net::Invite;
 use echosync_proto::StreamConfig;
 use echosync_receiver::{Controls, Event, ReceiverOptions};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
+
+/// How long a new receiver waits for the previous one to let go of the port.
+const PREVIOUS_STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// Starts receiving, unless already receiving.
 pub fn start(app: &AppHandle) {
@@ -20,7 +25,10 @@ pub fn start(app: &AppHandle) {
         return;
     }
     let id = inner.next_id();
+    let device = inner.settings.playback_device.clone();
     let controls = Arc::new(Controls::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let previous = inner.last_receiver.replace(finished.clone());
     inner.receiver = Some(ReceiverRun {
         id,
         controls: controls.clone(),
@@ -32,6 +40,16 @@ pub fn start(app: &AppHandle) {
     std::thread::Builder::new()
         .name("receiver".into())
         .spawn(move || {
+            // A receiver just stopped (switched off and on, another output)
+            // still holds the port for a moment.
+            let since = Instant::now();
+            while previous
+                .as_ref()
+                .is_some_and(|p| !p.load(Ordering::Acquire))
+                && since.elapsed() < PREVIOUS_STOP_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let state = app2.state::<App>();
             let opts = ReceiverOptions {
                 name: state.name.clone(),
@@ -43,6 +61,7 @@ pub fn start(app: &AppHandle) {
                 let mut out = open_system_playback(PlaybackConfig {
                     sample_rate: cfg.sample_rate,
                     channels: cfg.channels,
+                    device,
                     ..PlaybackConfig::default()
                 })
                 .map_err(|e| format!("cannot open the audio output: {e}"))?;
@@ -57,6 +76,8 @@ pub fn start(app: &AppHandle) {
                 )
                 .map_err(|e| e.to_string())
             })();
+            // The port and the output are released.
+            finished.store(true, Ordering::Release);
             {
                 let mut inner = state.lock();
                 if inner.receiver.as_ref().is_some_and(|r| r.id == id) {
@@ -78,6 +99,15 @@ pub fn stop(app: &AppHandle) {
         r.controls.stop();
     }
     changed(app);
+}
+
+/// Restarts a running receiver, e.g. on another output (the new one waits
+/// for the old one to release the port).
+pub fn restart(app: &AppHandle) {
+    if app.state::<App>().lock().receiver.is_some() {
+        stop(app);
+        start(app);
+    }
 }
 
 /// A new PIN for a sender to pair with.

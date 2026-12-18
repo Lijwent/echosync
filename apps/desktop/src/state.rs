@@ -18,6 +18,11 @@ pub struct Settings {
     pub mode: String,
     /// Start receiving when the app starts.
     pub receive_on_start: bool,
+    /// The output whose sound is sent (an `OutputDevice::id`); `None`: the
+    /// default output.
+    pub capture_device: Option<String>,
+    /// The output received audio plays on; `None`: the default output.
+    pub playback_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -26,6 +31,8 @@ impl Default for Settings {
             receiver: None,
             mode: PlaybackMode::Media.as_str().to_string(),
             receive_on_start: false,
+            capture_device: None,
+            playback_device: None,
         }
     }
 }
@@ -89,6 +96,8 @@ pub struct Inner {
     pub sender: Option<SenderRun>,
     pub receiver: Option<ReceiverRun>,
     pub found: Vec<Found>,
+    /// Set once the latest receiver thread has let go of the port.
+    pub last_receiver: Option<Arc<std::sync::atomic::AtomicBool>>,
     next_id: u64,
 }
 
@@ -214,6 +223,8 @@ mod tests {
             receiver: Some("Living room".into()),
             mode: "live".into(),
             receive_on_start: true,
+            capture_device: Some("Speakers".into()),
+            playback_device: None,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

@@ -103,6 +103,37 @@ function render() {
   }
 
   renderDevices(s.paired);
+  renderOutputs();
+}
+
+// ---- audio outputs -------------------------------------------------------
+
+let outputs = [];
+
+async function loadOutputs() {
+  try {
+    outputs = await invoke("list_outputs");
+  } catch (e) {
+    log(`Could not list the audio outputs: ${e}`, "error");
+  }
+  if (state) renderOutputs();
+}
+
+/// "Default output", the outputs, and a chosen one that is not there now.
+function renderOutputs() {
+  const pairs = [["capture-device", state.settings.capture_device],
+                 ["playback-device", state.settings.playback_device]];
+  for (const [id, chosen] of pairs) {
+    const sel = $(id);
+    if (document.activeElement === sel) continue;
+    const options = [new Option("Default output", "")];
+    for (const o of outputs) options.push(new Option(o.name, o.id));
+    if (chosen && !outputs.some((o) => o.id === chosen)) {
+      options.push(new Option(`${chosen} (not connected)`, chosen));
+    }
+    sel.replaceChildren(...options);
+    sel.value = chosen || "";
+  }
 }
 
 function renderDevices(paired) {
@@ -335,3 +366,14 @@ listen("sender", (ev) => onSender(ev.payload));
 listen("receiver", (ev) => onReceiver(ev.payload));
 listen("error", (ev) => error(ev.payload));
 refresh();
+
+$("capture-device").addEventListener("change", (ev) => {
+  invoke("set_capture_device", { id: ev.target.value || null });
+});
+$("playback-device").addEventListener("change", (ev) => {
+  invoke("set_playback_device", { id: ev.target.value || null });
+});
+// Outputs come and go (headsets, docks): list them again each time the window
+// comes to the front. Not when a list opens: new options would close it.
+window.addEventListener("focus", loadOutputs);
+loadOutputs();

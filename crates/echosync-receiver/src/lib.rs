@@ -345,7 +345,7 @@ pub fn run(
                     // media until it says otherwise.
                     mode = PlaybackMode::Media;
                     limits = opts.limits(mode);
-                    queue_target = limits.queue;
+                    queue_target = queue_for(limits.queue, device_period);
                     let target = opts
                         .fixed_buffer
                         .unwrap_or(limits.clamp(stream.buffer_target));
@@ -400,7 +400,7 @@ pub fn run(
                     Control::Mode(m) if m != mode => {
                         mode = m;
                         limits = opts.limits(m);
-                        queue_target = limits.queue;
+                        queue_target = queue_for(limits.queue, device_period);
                         if opts.fixed_buffer.is_none() {
                             let t = limits.clamp(stream.buffer_target);
                             if !stream.playing {
@@ -472,6 +472,13 @@ pub fn run(
             let drop = (queue_after_pull - queued_now).as_secs_f64();
             device_period += 0.2 * (drop - device_period);
             last_drain = now;
+            // A device that takes more at once than the queue holds runs
+            // dry before every pull: keep at least a period queued.
+            let q = queue_for(limits.queue, device_period);
+            if q.abs_diff(queue_target) > Duration::from_millis(2) {
+                queue_target = q;
+                stream.drift.set_target(stream.buffer_target + queue_target);
+            }
         }
         max_loop = max_loop.max(now - last_tick);
         last_tick = now;
@@ -685,10 +692,25 @@ pub fn run(
     Ok(())
 }
 
+/// The device queue to keep: the mode's, or a device period plus
+/// [`QUEUE_MARGIN`] if that is more. `period` is in seconds (0 until
+/// measured), counted up to [`MAX_DEVICE_PERIOD`] (a long stall is not a
+/// period).
+fn queue_for(configured: Duration, period: f64) -> Duration {
+    let period = Duration::from_secs_f64(period.clamp(0.0, MAX_DEVICE_PERIOD.as_secs_f64()));
+    configured.max(period + QUEUE_MARGIN)
+}
+
 fn ms_u16(d: Duration) -> u16 {
     d.as_millis().min(u16::MAX as u128) as u16
 }
 
+/// What the device queue holds beyond one device period: the receive loop
+/// tops it up every pass (~2 ms) and may be late by a few.
+const QUEUE_MARGIN: Duration = Duration::from_millis(5);
+/// Longest device period believed (PipeWire's largest default quantum is
+/// 8192 frames, 170 ms at 48 kHz; desktops use 1024 or less).
+const MAX_DEVICE_PERIOD: Duration = Duration::from_millis(100);
 /// The same refusal from the same address within this long is not reported again.
 const REFUSAL_QUIET: Duration = Duration::from_secs(30);
 /// How far the smoothed level must exceed its target (or a quarter of the
@@ -898,4 +920,22 @@ fn write_frame(
         out.write(pcm)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_queue_covers_a_period() {
+        let ms = Duration::from_millis;
+        // Unmeasured, or a 10 ms device: the configured queue.
+        assert_eq!(queue_for(ms(20), 0.0), ms(20));
+        assert_eq!(queue_for(ms(20), 0.010), ms(20));
+        // A PipeWire quantum of 1024 frames (21.3 ms) at 48 kHz.
+        let q = queue_for(ms(20), 1024.0 / 48_000.0);
+        assert!(q > ms(26) && q < ms(27), "{q:?}");
+        // A stall is not a period.
+        assert_eq!(queue_for(ms(20), 2.0), ms(105));
+    }
 }

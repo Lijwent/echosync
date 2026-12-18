@@ -24,7 +24,10 @@ pub fn start(app: &AppHandle) {
     let opts = SenderOptions {
         target: inner.settings.receiver.clone(),
         name: state.name.clone(),
-        source: Source::System(CaptureConfig::default()),
+        source: Source::System(CaptureConfig {
+            device: inner.settings.capture_device.clone(),
+            ..CaptureConfig::default()
+        }),
         mode: inner.settings.mode(),
         ..SenderOptions::default()
     };
