@@ -261,6 +261,15 @@ pub fn forget_sender(config_dir: String, key: String) -> u32 {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// A phone in a pocket has its screen off, and its Wi‑Fi then dozes: every
+/// 20–60 s nothing arrives for ~210 ms (the access point holds the packets;
+/// pings stall the same way, so it is the radio, not the app, and Android
+/// offers no way to stop it). The buffer covers that from the start, not
+/// only after the first hole was measured and played as a glitch.
+const PHONE_MIN_BUFFER: Duration = Duration::from_millis(250);
+/// Rarer, longer holes (~300 ms seen) raise the target up to this.
+const PHONE_MAX_BUFFER: Duration = Duration::from_millis(500);
+
 fn run(
     config: &ReceiverConfig,
     controls: &Controls,
@@ -277,6 +286,8 @@ fn run(
         fixed_buffer: config
             .fixed_buffer_ms
             .map(|ms| Duration::from_millis(ms as u64)),
+        min_buffer: PHONE_MIN_BUFFER,
+        max_buffer: PHONE_MAX_BUFFER,
         ..ReceiverOptions::default()
     };
     let cfg = StreamConfig::default();

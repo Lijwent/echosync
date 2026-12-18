@@ -95,10 +95,12 @@ fn pair_then_reconnect_without_pin() {
     }
     let got = wait_for(|| r.try_recv_audio());
     assert_eq!(got.len(), 900);
-    assert_eq!(
-        s.send_audio(&vec![0; max + 1]),
-        Err(DatagramError::TooLarge(max))
-    );
+    // Larger than any path MTU: MTU discovery may raise the limit between
+    // reading it and sending, so `max + 1` could fit by then.
+    match s.send_audio(&[0; 2000]) {
+        Err(DatagramError::TooLarge(m)) => assert!(m >= max, "{m} < {max}"),
+        other => panic!("{other:?}"),
+    }
     s.send_control(Control::Stop);
     assert_eq!(wait_for(|| r.try_recv_control()), Control::Stop);
     r.send_control(Control::Report(Default::default()));

@@ -265,6 +265,11 @@ pub fn run(
     let mut rx_bytes = 0usize;
     let mut pcm = Vec::with_capacity(stream.frame_len);
     let mut peak = 0.0f32;
+    // Longest gaps this second, to locate stalls: between two packets taken
+    // by this loop, and between two passes of the loop.
+    let mut last_packet: Option<Instant> = None;
+    let mut max_gap_loop = Duration::ZERO;
+    let mut max_loop = Duration::ZERO;
 
     let started = Instant::now();
     let mut last_refusal: Option<((std::net::IpAddr, String), Instant)> = None;
@@ -291,6 +296,7 @@ pub fn run(
                     });
                     // A new sender is a new stream: new clock, new timeline.
                     stream = Stream::new(&cfg, stream.buffer_target, queue_target)?;
+                    last_packet = None;
                 }
                 ListenerEvent::Paired { name, fingerprint } => {
                     on_event(Event::Paired { name, fingerprint })
@@ -321,6 +327,11 @@ pub fn run(
         // Drain everything that arrived.
         if let Some(s) = &session {
             while let Some(packet) = s.try_recv_audio() {
+                let t = Instant::now();
+                if let Some(l) = last_packet {
+                    max_gap_loop = max_gap_loop.max(t - l);
+                }
+                last_packet = Some(t);
                 rx_bytes += packet.len();
                 stream.on_packet(&cfg, &packet, on_event);
             }
@@ -376,6 +387,7 @@ pub fn run(
             device_period += 0.2 * (drop - device_period);
             last_drain = now;
         }
+        max_loop = max_loop.max(now - last_tick);
         last_tick = now;
 
         // The device clock paces playout: pull one frame from the jitter
@@ -541,10 +553,17 @@ pub fn run(
                     buffer_target_ms: stream.buffer_target.as_millis().min(u16::MAX as u128) as u16,
                     buffer_level_ms: level_ms.min(u16::MAX as u64) as u16,
                     drift_ppm: drift_ppm.round() as i32,
+                    underruns: s.underruns as u32,
+                    device_underrun_ms: (o.underrun * 1000 / cfg.sample_rate as u64) as u32,
+                    max_gap_net_ms: ms_u16(sess.take_max_datagram_gap()),
+                    max_gap_loop_ms: ms_u16(max_gap_loop),
+                    max_loop_ms: ms_u16(max_loop),
                 }));
             }
             peak = 0.0;
             rx_bytes = 0;
+            max_gap_loop = Duration::ZERO;
+            max_loop = Duration::ZERO;
             last_report = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -553,6 +572,10 @@ pub fn run(
         s.close();
     }
     Ok(())
+}
+
+fn ms_u16(d: Duration) -> u16 {
+    d.as_millis().min(u16::MAX as u128) as u16
 }
 
 /// The same refusal from the same address within this long is not reported again.

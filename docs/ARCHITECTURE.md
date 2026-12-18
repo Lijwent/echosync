@@ -210,6 +210,7 @@ Most of the quality comes from three receiver mechanisms.
    - When the buffer is **empty** (the sender stalled, or a Wi‑Fi burst is late), the frame is concealed the same way and the timeline moves on: if the frame arrives afterwards, it is dropped as late. A stall therefore costs a few concealed frames and leaves no extra latency. Two alternatives were worse. Refilling the buffer with silence is an audible gap. Stretching (concealing without moving on) adds latency at each stall; the drift controller learned it as clock drift and saturated at ±2000 ppm. Only after `2 × target + 2` empty frames in a row does playout stop and rebuffer.
    - **Raising the level to a new target.** The target can rise well after playout starts, for example from 20 to 72 ms once a bursty sender shows up (Linux system capture with a 2048-sample PipeWire quantum delivers 34–42 ms bursts). Drift correction alone adds only 2 ms per second, so the buffer used to stay short for 25 s. In the first ~12 s of that time it ran dry hundreds of times, dropping each late packet, which sounded very bad; drift showed −2000 ppm for longer. Now, while the controller's smoothed level is more than half a frame below target, (a) an empty buffer holds the timeline: it conceals and waits for the late frame instead of dropping it, and (b) between 250 ms and 2 s after an underrun, if the buffer's instantaneous level is short too, the receiver inserts one concealed frame at most every 50 ms (`stretched=` in the status line). Both extra checks come from tests over a real network (§7): in a delay spike, holding already adds the spike's length and the late packets then land in one burst, while the 1 s smoothed level still looks short; stretching then overfilled the buffer. The level reaches target within about a second and ends within half a frame of it, so drift stays near zero. Both only apply *while short*, which keeps the earlier problem away: a stall with the level already at target still conceals and moves on. Stretching also waits for an underrun: a target that rose without the buffer running dry (one scheduling hiccup) is left to drift correction, which is inaudible, rather than patched with concealed frames. Reproduced on the Ubuntu VM over loopback, Opus, 15 s clip: before, 417 underruns, segmental SNR 6–10 dB, 118 glitches in `compare`, drift −2000 ppm throughout; after, 8 underruns, 5 stretches, SNR 25–26 dB, no glitches, drift within ±150 ppm from the first second at the new target.
    - **Trimming an overfull buffer.** Holding the timeline through a stall keeps every concealed frame, so a long stall leaves that much extra latency once the late packets land. The first screen-off test on the phone (M4) had a Wi‑Fi stall that left 426 ms buffered against the 200 ms cap; drift correction drains 2 ms per second, so that would have taken nearly two minutes. Now, when the smoothed level is above target by more than a quarter of the target (at least 30 ms), at least 250 ms after the last underrun, the receiver drops one decoded frame at most every 50 ms (`trimmed=` in the status line), the mirror of stretching. It stops as soon as the instantaneous level would fall below target plus one frame, so the 1 s lag of the smoothed level cannot overshoot. A trim also resets a positive drift integral: the excess was not clock drift. Reproduced over loopback by pausing the sender for 900 ms: the level went from 850 ms to 250 ms in about 3 s (59 frames), drift correction then took the rest.
+   - **A phone with its screen off (M4).** Screen-off is how the phone is used, so it has to work. The first 1-hour soak failed with 131 underruns in 20 minutes. Timers in the report (control v2: the longest gap between datagrams on the network thread and in the receive loop, the longest receive-loop pass, and the sender's own longest gap between sends) put every stall in the same place. The sender sent every 10 ms, and the receive loop never stalled. The datagrams themselves stopped for 207–216 ms every 20–60 s (once 305 ms), then arrived in a burst. A 5 Hz ping from the PC was held up by the same ~210 ms at the same moments, so it is the phone's Wi‑Fi dozing (the access point keeps the packets until it wakes), not the app. With the screen on, the longest gap was 68 ms. The app already holds high-performance and low-latency Wi‑Fi locks and a wake lock. Raising the network thread to audio priority changed nothing. Android applies its Wi‑Fi "suspend optimizations" at screen-off and ignores the old setting that turned them off. The receiver therefore covers the hole. The phone app's buffer starts at 250 ms instead of 20 ms, so the first hole is not a glitch before the estimator has seen one, and may grow to 500 ms. The jitter estimator holds a spike for a minute, and these holes recur within that time, so they stay covered. The cost is about 250 ms of latency on a phone. A 30-minute screen-off soak with it (the run hit a tool time limit there) had 12 underruns, down from 131 in 20 minutes. They came in two events, where packets queued behind a doze arrived ~310–330 ms late. It also had 98 ms of device underrun, from receive-loop passes of up to 68 ms with the screen off. Next: a ~350 ms floor for music, a deeper output queue on the phone, and a content mode (music or video) set by the sender. Lip sync with video on the PC would need the sender to delay the picture, or to report the latency to the player; that is for later.
 2. **Clock drift compensation**
    - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
    - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
@@ -302,6 +303,19 @@ WAV file (`--source file:WAV`, paced like the tone, so runs repeat), and
   as one glitch); Opus has no glitches, a segmental SNR above 15 dB and a
   spectral distance below 3 dB; 5 % loss shows up as glitches in proportion
   to the dropped packets; raw with a +500 ppm sender clock stays clean.
+- **Soak (`tools/soak.sh`):** streams a WAV (`--wav`, or `--mp3` through
+  ffmpeg) to a paired receiver for `--minutes` (60 by default). The
+  receiver's report, once a second in the sender's log, now carries
+  underruns and device underruns too (control protocol v2). With
+  `--adb SERIAL` it also starts the phone app's receiver, keeps the screen
+  off, logs power state and battery each minute, and reads the app's stats
+  20 s before the end. `tools/soak_report.py` writes `seconds.csv` and a
+  report: totals, drift and buffer figures after the first minute, a table
+  per 10 minutes, the worst seconds, and the M2 verdict (no underruns,
+  drift never stuck at the ±2000 ppm limit). The gap timers (sender,
+  phone network thread, receive loop, loop pass) show where each stall
+  happened. `--screen on` is the control run, with the screen kept on
+  while charging.
 
 Measured: Opus at 192 kbps on the clip, 25–26 dB segmental SNR, 0.6–1.3 dB
 spectral distance, no glitches, both on loopback and from the Ubuntu VM
@@ -560,10 +574,44 @@ Rules:
 | **M1 – Desktop MVP** ✅ | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅, validated in a Windows 11 VM ✅ | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅, end-to-end output comparison (`compare`, e2e tests) ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
-| **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR pairing (phone scans the sender's code) ✅, `NsdManager` if needed | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
+| **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR pairing (phone scans the sender's code) ✅, `NsdManager` not needed (the Rust mDNS works with a `MulticastLock`), 1-hour soak (`tools/soak.sh`) | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
 | **Later: rooms** | Every sender connected to every receiver, a coordinator choosing where each sound plays (see below) | Music follows you between rooms with no re-pairing |
+
+**M5 plan (desktop app).** Windows builds are native (MSVC) on the Windows
+VM, not cross-compiled from WSL: WebView2, the NSIS installer and the audio
+APIs are tested where they run. The VM is declared in `infra/windows-vm/`:
+a WinGet Configuration file for the toolchain, an idempotent `setup.ps1`
+(SSH, firewall rules, power, folders) and a one-time `bootstrap.ps1` for SSH
+on a fresh VM. `tools/vm-windows.sh` provisions it (`provision --check`
+reports drift), sends the working tree as a git bundle and builds or tests
+there. A new evaluation VM (they expire after 90 days) is two commands
+away. In order:
+
+1. **`echosync-sender` crate:** the send loop (capture → encode → rate
+   adaptation → session, reconnection, pairing by code) moves out of the CLI
+   into a library with events and controls, as `echosync-receiver` did for
+   the phone app. The CLI keeps its output.
+2. **Tray app (`apps/desktop`, Tauri 2):** one process that can send and
+   receive. Tray menu: start/stop sending, pick the receiver, receive on this
+   PC. A small window: paired devices (forget), the pairing code and PIN,
+   live stats. Plain HTML/JS frontend with Tauri's global API, so the
+   build needs no Node toolchain. Settings in the config directory next to
+   `paired.txt`.
+3. **Device picker:** capture from a chosen output (already in the CLI:
+   `--device`), play to a chosen output.
+4. **Per-app capture:** Windows process loopback
+   (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, Windows 10 2004+,
+   include or exclude a process tree); PipeWire: an "EchoSync" virtual sink
+   whose monitor is captured, with chosen apps' streams moved to it.
+5. **Installers:** NSIS on Windows with the firewall rule (below), `.deb`
+   and AppImage on Linux with the firewalld/ufw profiles. Autostart option.
+6. **Exit test:** on a fresh Windows VM, install, pair the phone by scanning
+   the code, and play, in under a minute.
+
+The tray app is also where the coordinator of the rooms idea would live
+later, using the control stream described there.
 
 **M5 firewall setup:** a receiver should work on the first try, without the
 user finding the firewall settings. The app runs unelevated, so the rule is

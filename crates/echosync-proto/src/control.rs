@@ -7,7 +7,8 @@ use crate::{ProtoError, StreamConfig};
 use serde::{Deserialize, Serialize};
 
 /// Version of the control protocol, exchanged in [`Control::Hello`].
-pub const CONTROL_VERSION: u16 = 1;
+/// v2: [`ReceiverReport`] gained underrun counters.
+pub const CONTROL_VERSION: u16 = 2;
 
 /// Largest control frame accepted. Real messages are well under 1 KB.
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
@@ -131,6 +132,17 @@ pub struct ReceiverReport {
     /// Drift correction applied by the receiver, in ppm (positive: sender
     /// clock fast).
     pub drift_ppm: i32,
+    /// Times the jitter buffer ran dry (each a concealed frame).
+    pub underruns: u32,
+    /// Audio the output device had to fill with silence, in milliseconds.
+    pub device_underrun_ms: u32,
+    /// Longest gaps since the previous report, in milliseconds, to locate
+    /// stalls: between two audio datagrams as the network thread got them,
+    /// between two as the receive loop got them, and between two passes of
+    /// the receive loop.
+    pub max_gap_net_ms: u16,
+    pub max_gap_loop_ms: u16,
+    pub max_loop_ms: u16,
 }
 
 /// Serializes `msg` as one length-prefixed frame.
@@ -213,6 +225,11 @@ mod tests {
                 buffer_target_ms: 40,
                 buffer_level_ms: 38,
                 drift_ppm: -312,
+                underruns: 3,
+                device_underrun_ms: 7,
+                max_gap_net_ms: 12,
+                max_gap_loop_ms: 14,
+                max_loop_ms: 3,
             }),
             Control::Stop,
         ]

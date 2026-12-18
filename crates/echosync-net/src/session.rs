@@ -101,6 +101,8 @@ pub struct Session {
     control_rx: std_mpsc::Receiver<Control>,
     audio_rx: std_mpsc::Receiver<Bytes>,
     datagrams_queued: AtomicU64,
+    /// Longest gap between two received datagrams, in µs, since last taken.
+    datagram_gap_us: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -149,8 +151,16 @@ impl Session {
             }
         });
         let c = conn.clone();
+        let datagram_gap_us = Arc::new(AtomicU64::new(0));
+        let gap = datagram_gap_us.clone();
         rt().spawn(async move {
+            let mut last: Option<std::time::Instant> = None;
             while let Ok(d) = c.read_datagram().await {
+                let now = std::time::Instant::now();
+                if let Some(l) = last {
+                    gap.fetch_max((now - l).as_micros() as u64, Ordering::Relaxed);
+                }
+                last = Some(now);
                 if audio_tx.send(d).is_err() {
                     return;
                 }
@@ -164,7 +174,14 @@ impl Session {
             control_rx,
             audio_rx,
             datagrams_queued: AtomicU64::new(0),
+            datagram_gap_us,
         }
+    }
+
+    /// The longest gap between two audio datagrams as the network thread
+    /// received them, since the previous call (for locating stalls).
+    pub fn take_max_datagram_gap(&self) -> Duration {
+        Duration::from_micros(self.datagram_gap_us.swap(0, Ordering::Relaxed))
     }
 
     pub fn peer(&self) -> &PeerInfo {

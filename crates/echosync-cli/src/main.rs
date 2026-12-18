@@ -380,6 +380,9 @@ fn send(args: &[String]) -> Result<()> {
         let mut last_report = Instant::now();
         let mut seq: u32 = 0;
         let mut lost: Option<String> = None;
+        // Longest gap between two sends this second (sender-side stalls).
+        let mut last_send: Option<Instant> = None;
+        let mut max_send_gap = Duration::ZERO;
         while frames == 0 || total < frames {
             match capture.as_mut() {
                 Some(c) => c.read(&mut pcm)?,
@@ -401,6 +404,11 @@ fn send(args: &[String]) -> Result<()> {
                 dropped += 1;
             } else {
                 let packet = header.encode_packet(&payload);
+                let t = Instant::now();
+                if let Some(l) = last_send {
+                    max_send_gap = max_send_gap.max(t - l);
+                }
+                last_send = Some(t);
                 match session.send_audio(&packet) {
                     Ok(()) => sent_bytes += packet.len(),
                     // The path MTU shrank (black-hole fallback): the frame is lost.
@@ -460,12 +468,18 @@ fn send(args: &[String]) -> Result<()> {
                 };
                 let receiver_info = match &report {
                     Some(r) => format!(
-                        " | receiver: concealed={} jitter={:.1}ms buffer={}/{}ms drift={:+}ppm{}",
+                        " | receiver: concealed={} underrun={} dev-underrun={}ms jitter={:.1}ms \
+                         buffer={}/{}ms drift={:+}ppm gaps={}/{}/{}ms{}",
                         r.concealed,
+                        r.underruns,
+                        r.device_underrun_ms,
                         r.jitter_us as f64 / 1000.0,
                         r.buffer_level_ms,
                         r.buffer_target_ms,
                         r.drift_ppm,
+                        r.max_gap_net_ms,
+                        r.max_gap_loop_ms,
+                        r.max_loop_ms,
                         if adapt {
                             format!(" loss={:.1}%", adapter.loss_pct())
                         } else {
@@ -478,8 +492,9 @@ fn send(args: &[String]) -> Result<()> {
                 // stream (unsent = queued but not sent yet, or dropped as stale).
                 let link = session.link_stats();
                 println!(
-                    "sent={seq} rate={kbps:.0}kbps rtt={:.1}ms | link: cwnd={}KB lost={} \
+                    "sent={seq} rate={kbps:.0}kbps send-gap={}ms rtt={:.1}ms | link: cwnd={}KB lost={} \
                      congestion={} unsent={}{capture_info}{receiver_info}",
+                    max_send_gap.as_millis(),
                     link.rtt.as_secs_f64() * 1e3,
                     link.cwnd / 1024,
                     link.lost_packets,
@@ -487,6 +502,7 @@ fn send(args: &[String]) -> Result<()> {
                     link.datagrams_queued.saturating_sub(link.datagrams_sent),
                 );
                 last_report = Instant::now();
+                max_send_gap = Duration::ZERO;
             }
         }
         let Some(why) = lost else {

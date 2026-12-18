@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://aka.ms/configuration-dsc-schema/0.2
+#
+# Build tools for EchoSync on a Windows 11 dev VM (Hyper-V Quick Create image).
+# Applied by setup.ps1 (`winget configure`); safe to re-apply: each resource
+# only acts when the machine differs from what is declared here.
+#
+#   winget configure test     -f configuration.winget   # report drift only
+#   winget configure          -f configuration.winget --accept-configuration-agreements
+properties:
+  configurationVersion: 0.2.0
+  assertions:
+    - resource: Microsoft.Windows.Developer/OsVersion
+      directives:
+        description: Windows 11 22H2 or later
+        allowPrerelease: true
+      settings:
+        MinVersion: "10.0.22621"
+  resources:
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: git
+      directives:
+        description: Git (also used to receive the source as a bundle)
+        allowPrerelease: true
+      settings:
+        id: Git.Git
+        source: winget
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: cmake
+      directives:
+        description: CMake (builds libopus for the Opus codec)
+        allowPrerelease: true
+      settings:
+        id: Kitware.CMake
+        source: winget
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: rustup
+      directives:
+        description: Rustup (toolchain set up by setup.ps1)
+        allowPrerelease: true
+      settings:
+        id: Rustlang.Rustup
+        source: winget
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: vs
+      directives:
+        description: Visual Studio 2022 Community (ships with the Quick Create image)
+        allowPrerelease: true
+      settings:
+        id: Microsoft.VisualStudio.2022.Community
+        source: winget
+    - resource: Microsoft.VisualStudio.DSC/VSComponents
+      dependsOn:
+        - vs
+      directives:
+        description: MSVC x64 tools and the Windows 11 SDK (Rust's MSVC linker)
+        allowPrerelease: true
+      settings:
+        productId: Microsoft.VisualStudio.Product.Community
+        channelId: VisualStudio.17.Release
+        components:
+          - Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          - Microsoft.VisualStudio.Component.Windows11SDK.22621
+        includeRecommended: false
