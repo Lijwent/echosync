@@ -628,6 +628,19 @@ away. In order:
    advertise them with 120 s, and a killed one went offline in the app
    within 2.5 minutes. A second start of the app shows the running one's
    window. Not done yet: autostart (step 6).
+   On Linux (Ubuntu VM, Xvfb), the window renders the same. Started over
+   SSH by a user without its own desktop session, GTK hangs in
+   `g_application_register` waiting on D-Bus; `dbus-run-session` fixes
+   that. Receiving there from a Windows CLI sender across the LAN (through
+   a NAT port forward, rtt ~5 ms): paired by the window's PIN, 5 s tone,
+   no concealed frames or underruns. That user's PipeWire output is a
+   dummy sink pulling 1024 frames (21 ms) at a time, more than the 20 ms
+   device queue: the level stayed 18–41 ms over target with drift at
+   +2000 ppm, and the device played silence for ~5 ms/s. Sizing the
+   queue to the device period is for step 3 (real outputs). The pairing
+   link of a receiver behind NAT carries its internal address,
+   useless to a phone; it worked here only because the sender was given
+   the forwarded address.
 3. **Device picker:** capture from a chosen output (already in the CLI:
    `--device`), play to a chosen output.
 4. **Per-app capture:** Windows process loopback
