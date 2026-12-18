@@ -79,7 +79,9 @@ Step 'rustfmt and clippy' {
     rustup component add rustfmt clippy
 }
 Step 'Tauri CLI 2 (cargo tauri)' {
-    (& cargo tauri --version 2>$null) -match '^tauri-cli 2\.'
+    # Through cmd: PowerShell 5.1 turns a native command's stderr into a
+    # terminating error under ErrorActionPreference Stop, even redirected.
+    (cmd /c 'cargo tauri --version 2>nul') -match '^tauri-cli 2\.'
 } {
     # A few minutes: it is compiled.
     cargo install tauri-cli --version '^2' --locked
