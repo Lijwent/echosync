@@ -12,11 +12,16 @@
 //! fixed stream format, f32 at the configured rate and channel count.
 
 mod backend;
+// No capture backend on Android yet (sending from Android is v2).
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod capture;
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod capture_stream;
 mod playback;
 mod playback_stream;
 
+#[cfg(target_os = "android")]
+mod aaudio;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(windows)]

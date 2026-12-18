@@ -1,0 +1,5 @@
+.gradle/
+build/
+local.properties
+# Built by the buildRust task from the Rust workspace.
+app/src/main/jniLibs/

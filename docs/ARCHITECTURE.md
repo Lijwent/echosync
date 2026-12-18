@@ -93,8 +93,10 @@ new capture or playback backend.
 ALSA, which adds a dependency and a conversion layer on PipeWire systems. It also
 cannot ask the OS to resample, so EchoSync would need its own resampler whenever
 the device does not run at 48 kHz. Talking to PipeWire and WASAPI directly
-reuses the capture code and lets the OS convert formats. Android will use
-AAudio (through `cpal` or `oboe`) in M4.
+reuses the capture code and lets the OS convert formats. Android uses AAudio
+directly too (M4, `echosync-audio/src/aaudio.rs` through the `ndk` crate):
+f32, low-latency shared stream, a buffer of two bursts, reopened on a
+disconnect (headphones unplugged, Bluetooth switched).
 
 **Playback implementation (M1):** the receiver writes decoded PCM into a
 lock-free queue (`echosync-audio::PlaybackStream`), and the device callback
@@ -207,6 +209,7 @@ Most of the quality comes from three receiver mechanisms.
    - When a frame is missing at playout time, it asks the decoder for **PLC** (Opus) or extends the waveform by one pitch period (raw/PCM).
    - When the buffer is **empty** (the sender stalled, or a Wi‑Fi burst is late), the frame is concealed the same way and the timeline moves on: if the frame arrives afterwards, it is dropped as late. A stall therefore costs a few concealed frames and leaves no extra latency. Two alternatives were worse. Refilling the buffer with silence is an audible gap. Stretching (concealing without moving on) adds latency at each stall; the drift controller learned it as clock drift and saturated at ±2000 ppm. Only after `2 × target + 2` empty frames in a row does playout stop and rebuffer.
    - **Raising the level to a new target.** The target can rise well after playout starts, for example from 20 to 72 ms once a bursty sender shows up (Linux system capture with a 2048-sample PipeWire quantum delivers 34–42 ms bursts). Drift correction alone adds only 2 ms per second, so the buffer used to stay short for 25 s. In the first ~12 s of that time it ran dry hundreds of times, dropping each late packet, which sounded very bad; drift showed −2000 ppm for longer. Now, while the controller's smoothed level is more than half a frame below target, (a) an empty buffer holds the timeline: it conceals and waits for the late frame instead of dropping it, and (b) between 250 ms and 2 s after an underrun, if the buffer's instantaneous level is short too, the receiver inserts one concealed frame at most every 50 ms (`stretched=` in the status line). Both extra checks come from tests over a real network (§7): in a delay spike, holding already adds the spike's length and the late packets then land in one burst, while the 1 s smoothed level still looks short; stretching then overfilled the buffer. The level reaches target within about a second and ends within half a frame of it, so drift stays near zero. Both only apply *while short*, which keeps the earlier problem away: a stall with the level already at target still conceals and moves on. Stretching also waits for an underrun: a target that rose without the buffer running dry (one scheduling hiccup) is left to drift correction, which is inaudible, rather than patched with concealed frames. Reproduced on the Ubuntu VM over loopback, Opus, 15 s clip: before, 417 underruns, segmental SNR 6–10 dB, 118 glitches in `compare`, drift −2000 ppm throughout; after, 8 underruns, 5 stretches, SNR 25–26 dB, no glitches, drift within ±150 ppm from the first second at the new target.
+   - **Trimming an overfull buffer.** Holding the timeline through a stall keeps every concealed frame, so a long stall leaves that much extra latency once the late packets land. The first screen-off test on the phone (M4) had a Wi‑Fi stall that left 426 ms buffered against the 200 ms cap; drift correction drains 2 ms per second, so that would have taken nearly two minutes. Now, when the smoothed level is above target by more than a quarter of the target (at least 30 ms), at least 250 ms after the last underrun, the receiver drops one decoded frame at most every 50 ms (`trimmed=` in the status line), the mirror of stretching. It stops as soon as the instantaneous level would fall below target plus one frame, so the 1 s lag of the smoothed level cannot overshoot. A trim also resets a positive drift integral: the excess was not clock drift. Reproduced over loopback by pausing the sender for 900 ms: the level went from 850 ms to 250 ms in about 3 s (59 frames), drift correction then took the rest.
 2. **Clock drift compensation**
    - The sender's and receiver's sound cards differ by about 10–100 ppm, which is roughly 3–4 seconds per day. Without correction, the buffer slowly underflows or overflows.
    - A PI controller watches the buffer fill level and nudges a `rubato` resampling ratio by ±0.1 %. This is inaudible, and there are no clicks from dropping or duplicating samples.
@@ -334,11 +337,13 @@ echosync/
 │   │                             # WAV files and offline output analysis
 │   ├── echosync-net/             # QUIC transport, identity, pairing, mDNS discovery
 │   ├── echosync-audio/           # platform capture/playback backends (cfg per OS)
+│   ├── echosync-receiver/        # the receive loop (network → jitter buffer →
+│   │                             # drift → output) as a library, with events
 │   ├── echosync-cli/             # `echosync send` / `echosync receive`
-│   └── echosync-ffi/             # UniFFI bindings for Android                  (later)
+│   └── echosync-ffi/             # UniFFI bindings for the Android app
 ├── apps/
 │   ├── desktop/                  # Tauri tray app                                (later)
-│   └── android/                  # Kotlin/Compose app + Rust core .so            (later)
+│   └── android/                  # Kotlin/Compose app + Rust core .so
 └── docs/
 ```
 
@@ -497,7 +502,7 @@ Rules:
 | **M1 – Desktop MVP** ✅ | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅, validated in a Windows 11 VM ✅ | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅, end-to-end output comparison (`compare`, e2e tests) ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
-| **M4 – Android receiver** | UniFFI bindings, Oboe/AAudio sink, Compose UI, foreground service | Phone plays PC audio with the screen off |
+| **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR scan / `NsdManager` | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
 

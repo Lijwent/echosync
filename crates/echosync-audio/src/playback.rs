@@ -44,7 +44,11 @@ pub fn open_system_playback(config: PlaybackConfig) -> Result<PlaybackStream, Au
     {
         crate::wasapi::playback::open(config)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "android")]
+    {
+        crate::aaudio::open(config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     {
         let _ = config;
         Err(AudioError::Unsupported)

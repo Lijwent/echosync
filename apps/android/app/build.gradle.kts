@@ -1,0 +1,99 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "dev.echosync.android"
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
+    ndkVersion = "29.0.14206865"
+
+    defaultConfig {
+        applicationId = "dev.echosync.android"
+        // AAudio and the Rust core's networking need API 26.
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1.0"
+        ndk {
+            // Phones, and the x86_64 emulator.
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            // Until there is a release key: installable for testing.
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    sourceSets {
+        getByName("main") {
+            kotlin.directories += "build/generated/uniffi"
+        }
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
+    implementation(composeBom)
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    // UniFFI's Kotlin bindings call the Rust library through JNA.
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+}
+
+// --- Rust: the receiver core (crates/echosync-ffi) -------------------------
+
+val workspace = rootDir.resolve("../..").canonicalFile
+val cargoPath = "${System.getProperty("user.home")}/.cargo/bin:${System.getenv("PATH")}"
+val ndkDir = androidComponents.sdkComponents.ndkDirectory
+val jniLibs = file("src/main/jniLibs")
+
+// Builds libechosync_ffi.so for each ABI into src/main/jniLibs.
+val buildRust = tasks.register<Exec>("buildRust") {
+    group = "rust"
+    workingDir = workspace
+    environment("PATH", cargoPath)
+    doFirst { environment("ANDROID_NDK_HOME", ndkDir.get().asFile.absolutePath) }
+    commandLine(
+        "cargo", "ndk", "-t", "arm64-v8a", "-t", "x86_64", "-P", "26",
+        "-o", jniLibs.absolutePath, "build", "--release", "-p", "echosync-ffi",
+    )
+    inputs.dir(workspace.resolve("crates"))
+    inputs.file(workspace.resolve("Cargo.lock"))
+    outputs.dir(jniLibs)
+}
+
+// Generates the Kotlin bindings from the built library.
+val generateBindings = tasks.register<Exec>("generateBindings") {
+    group = "rust"
+    dependsOn(buildRust)
+    val out = file("build/generated/uniffi")
+    workingDir = workspace
+    environment("PATH", cargoPath)
+    commandLine(
+        "cargo", "run", "-q", "-p", "echosync-ffi", "--features", "bindgen",
+        "--bin", "uniffi-bindgen", "--", "generate",
+        "--library", jniLibs.resolve("arm64-v8a/libechosync_ffi.so").absolutePath,
+        "--language", "kotlin", "--no-format", "--out-dir", out.absolutePath,
+    )
+    inputs.file(jniLibs.resolve("arm64-v8a/libechosync_ffi.so"))
+    outputs.dir(out)
+}
+
+tasks.named("preBuild") { dependsOn(generateBindings) }

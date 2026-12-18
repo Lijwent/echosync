@@ -130,6 +130,20 @@ pub fn default_device_name() -> String {
     }
 }
 
+/// The address other machines on the LAN most likely reach us at: the one
+/// the OS would use for an outside destination (no packet is sent).
+pub fn local_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// `echosync://HOST:PORT?fp=HEX&pin=DIGITS`: everything a sender needs to
+/// pair, in one string (and in the QR code).
+pub fn pairing_link(addr: std::net::SocketAddr, fp: &Fingerprint, pin: &str) -> String {
+    format!("echosync://{addr}?fp={}&pin={pin}", fp.to_hex())
+}
+
 /// Whether `ip` belongs to the local network: private IPv4, loopback,
 /// link-local, or IPv6 unique-local. By default receivers accept only these.
 pub fn is_local_address(ip: IpAddr) -> bool {

@@ -5,6 +5,8 @@ members = [
     "crates/echosync-core",
     "crates/echosync-audio",
     "crates/echosync-net",
+    "crates/echosync-receiver",
+    "crates/echosync-ffi",
     "crates/echosync-cli",
 ]
 
@@ -19,3 +21,4 @@ echosync-proto = { path = "crates/echosync-proto" }
 echosync-core = { path = "crates/echosync-core" }
 echosync-audio = { path = "crates/echosync-audio" }
 echosync-net = { path = "crates/echosync-net" }
+echosync-receiver = { path = "crates/echosync-receiver" }

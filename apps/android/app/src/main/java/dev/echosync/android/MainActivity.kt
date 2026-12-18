@@ -1,0 +1,230 @@
+package dev.echosync.android
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.echosync.ffi.forgetSender
+import dev.echosync.ffi.pairedSenders
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
+        handleTestIntent(intent)
+        setContent {
+            val ctx = LocalContext.current
+            val dark = isSystemInDarkTheme()
+            val colors = when {
+                Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
+                Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
+                dark -> darkColorScheme()
+                else -> lightColorScheme()
+            }
+            MaterialTheme(colorScheme = colors) {
+                Surface(Modifier.fillMaxSize()) {
+                    val ui by ReceiverState.ui.collectAsStateWithLifecycle()
+                    Screen(
+                        ui = ui,
+                        name = ReceiverService.deviceName(this),
+                        onStart = { startReceiver(null) },
+                        onStop = { sendToService(ReceiverService.ACTION_STOP) },
+                        onPair = { sendToService(ReceiverService.ACTION_PAIR) },
+                        onForget = { fp ->
+                            forgetSender(filesDir.absolutePath, fp)
+                            ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleTestIntent(intent)
+    }
+
+    /**
+     * Debug builds only, for automated tests over adb:
+     * `am start -n dev.echosync.android/.MainActivity --ez start true [--es record_wav PATH]`
+     * and `--ez stop true`.
+     */
+    private fun handleTestIntent(intent: Intent?) {
+        if (!BuildConfig.DEBUG || intent == null) return
+        if (intent.getBooleanExtra("stop", false)) sendToService(ReceiverService.ACTION_STOP)
+        if (intent.getBooleanExtra("start", false)) {
+            startReceiver(intent.getStringExtra(ReceiverService.EXTRA_RECORD_WAV))
+        }
+    }
+
+    private fun startReceiver(recordWav: String?) {
+        val i = Intent(this, ReceiverService::class.java)
+        recordWav?.let { i.putExtra(ReceiverService.EXTRA_RECORD_WAV, it) }
+        ContextCompat.startForegroundService(this, i)
+    }
+
+    private fun sendToService(action: String) {
+        if (ReceiverState.ui.value.running) {
+            startService(Intent(this, ReceiverService::class.java).setAction(action))
+        }
+    }
+}
+
+@Composable
+private fun Screen(
+    ui: UiState,
+    name: String,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onPair: () -> Unit,
+    onForget: (String) -> Unit,
+) {
+    Column(
+        Modifier
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text("EchoSync", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+        Text(
+            buildString {
+                append(name)
+                ui.fingerprint?.let { append(" · $it") }
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val headline = when {
+                    !ui.running -> "Stopped"
+                    ui.sender != null -> "Playing from ${ui.sender}"
+                    else -> "Waiting for a sender"
+                }
+                Text(headline, style = MaterialTheme.typography.titleLarge)
+                if (ui.running) {
+                    ui.listening?.let { addr ->
+                        Text("Listening on $addr" + if (ui.discoverable) "" else " (not discoverable)")
+                    }
+                    ui.stream?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (ui.running) {
+                        Button(onClick = onStop) { Text("Stop") }
+                        if (ui.pin == null) OutlinedButton(onClick = onPair) { Text("Pair a new sender") }
+                    } else {
+                        Button(onClick = onStart) { Text("Start receiving") }
+                    }
+                }
+            }
+        }
+
+        if (ui.running && ui.pin != null) PairingCard(ui.pin, ui.link)
+        ui.status?.let { if (ui.sender != null) StatsCard(it) }
+        ui.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+        if (ui.paired.isNotEmpty()) {
+            Text("Paired senders", style = MaterialTheme.typography.titleMedium)
+            ui.paired.forEach { p ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name)
+                        Text(p.fingerprint, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { onForget(p.fingerprint) }) { Text("Forget") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairingCard(pin: String, link: String?) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Pair a sender", style = MaterialTheme.typography.titleMedium)
+            Text("On the PC, run echosync send and enter this PIN:")
+            Text(
+                "${pin.take(3)} ${pin.drop(3)}",
+                fontSize = 44.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
+            )
+            link?.let {
+                Text("or: echosync send ${hostOf(it)} --pin $pin",
+                    fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsCard(s: dev.echosync.ffi.ReceiverStatus) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Stream", style = MaterialTheme.typography.titleMedium)
+            Stat("Buffer", "${s.levelMs} / ${s.targetMs} ms")
+            Stat("Jitter", "%.1f ms, peak %.0f ms".format(s.jitterMs, s.spikeMs))
+            Stat("Clock drift", "%+.0f ppm".format(s.driftPpm))
+            Stat("Round trip", "%.1f ms".format(s.rttMs))
+            Stat("Bitrate", "%.0f kbps".format(s.kbps))
+            Stat("Underruns", "${s.underruns}")
+            Stat("Concealed", "${s.concealed} lost, ${s.stretched} stretched, ${s.trimmed} trimmed")
+            Stat("Device underruns", "${s.deviceUnderrunMs} ms")
+        }
+    }
+}
+
+@Composable
+private fun Stat(label: String, value: String) {
+    Row(Modifier.fillMaxWidth()) {
+        Text(label, Modifier.weight(0.42f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(0.58f), style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+/** `HOST:PORT` from an `echosync://HOST:PORT?...` link. */
+private fun hostOf(link: String): String = link.removePrefix("echosync://").substringBefore('?')

@@ -1,14 +1,47 @@
 # EchoSync for Android (milestone M4)
 
-Kotlin + Jetpack Compose receiver app. The Rust core (`echosync-core`, `echosync-net`)
-is built for `aarch64-linux-android` / `x86_64-linux-android` with `cargo-ndk`
-and exposed through UniFFI (`crates/echosync-ffi`, not created yet).
+Kotlin + Jetpack Compose receiver app. The Rust receive loop
+(`crates/echosync-receiver`) is built for `aarch64-linux-android` /
+`x86_64-linux-android` with `cargo-ndk` and exposed through UniFFI
+(`crates/echosync-ffi`, Kotlin package `dev.echosync.ffi`).
 
-Planned pieces:
-- Foreground service that keeps the stream alive with the screen off
-- `WifiLock(WIFI_MODE_FULL_LOW_LATENCY)` against Wi-Fi power-save bursts
-- AAudio/Oboe low-latency output
-- `NsdManager` discovery and QR-code pairing
+Done:
+- Foreground service (`mediaPlayback`) that keeps the stream alive with the
+  screen off: partial wake lock, `WifiLock` (`FULL_LOW_LATENCY` on Android
+  10+, `FULL_HIGH_PERF` before), `MulticastLock` so mDNS works
+- AAudio low-latency output (`echosync-audio/src/aaudio.rs`)
+- Compose UI: status, pairing PIN, live stats, paired senders (forget)
+
+Still to do:
+- QR-code pairing (scan the sender's link, show the receiver's)
+- `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones
+
+## Building and running the app
+
+```bash
+cd apps/android
+./gradlew assembleDebug          # builds the Rust .so (both ABIs), the bindings, the APK
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Gradle runs `cargo ndk … -P 26 build --release -p echosync-ffi` into
+`app/src/main/jniLibs/` (git-ignored), then generates the Kotlin bindings into
+`app/build/generated/uniffi/`. It needs `cargo-ndk`, the Android Rust targets
+and `local.properties` with `sdk.dir` (git-ignored; Android Studio writes it).
+
+Debug builds accept test extras, so the receiver can be driven from adb:
+
+```bash
+adb shell am start -n dev.echosync.android/.MainActivity --ez start true
+adb shell am start -n dev.echosync.android/.MainActivity --ez start true \
+    --es record_wav /data/data/dev.echosync.android/files/out.wav   # also record the output
+adb shell am start -n dev.echosync.android/.MainActivity --ez stop true
+adb shell run-as dev.echosync.android cat files/out.wav > out.wav  # then `echosync compare`
+```
+
+On the test phone, logcat shows nothing from apps, not even `log -t`. Read the
+screen with `adb shell uiautomator dump` instead, or the receiver reports that
+the sender prints.
 
 ## Development setup (WSL2, Linux)
 
@@ -132,3 +165,24 @@ drops incoming multicast unless an app holds a `MulticastLock`; the app will
 use one, or `NsdManager`). The first handshake takes 120–970 ms, likely Wi‑Fi
 power saving waking up, the case the planned `WifiLock` is for. `gethostname`
 returns `localhost` on Android, so the app must pass a name (the device model).
+
+**The app on the phone (2026-12-18).** From WSL, `echosync discover` finds
+"moto e22" once the app runs (its `MulticastLock` fixes the mDNS problem
+above). `send "moto e22" --pin …` pairs, and later connections need no PIN.
+Recorded output, 15 s Opus clip: SNR 25.5 / 24.6 dB, drift +67 ppm. Mid-stream
+the UI showed buffer 53/44 ms, jitter 0.9 ms, RTT 8.5 ms.
+
+**Screen off.** With the phone dozing, playback goes on (wake lock, Wi‑Fi lock,
+foreground service), but two things came up:
+
+- *Discovery fails*: a dozing phone answers no mDNS queries, even with the
+  `MulticastLock` held (likely the Wi‑Fi packet filter Android applies with the
+  screen off). `echosync send NAME` now falls back to the last address of a
+  paired receiver with that name, with its fingerprint pinned, as `send` without
+  a name already did.
+- *Wi‑Fi stalls*: in the first 60 s run, one stall of a few hundred ms left
+  426 ms buffered against the 200 ms cap, draining at only 2 ms/s. The
+  receiver now trims an overfull buffer (see ARCHITECTURE §"Trimming"). A second
+  run, 90 s of tone with the phone dozing throughout: no loss, nothing
+  concealed. One delay spike raised the target to 200 ms, and the level then
+  held at 197–222 ms.

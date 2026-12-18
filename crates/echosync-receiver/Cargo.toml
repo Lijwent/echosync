@@ -1,0 +1,13 @@
+[package]
+name = "echosync-receiver"
+description = "EchoSync receiver: accepts senders, buffers, corrects drift and plays (shared by the CLI and the apps)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+echosync-proto.workspace = true
+echosync-core = { workspace = true, features = ["opus"] }
+echosync-audio.workspace = true
+echosync-net.workspace = true

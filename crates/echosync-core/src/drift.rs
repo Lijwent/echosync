@@ -206,6 +206,16 @@ impl DriftController {
         }
     }
 
+    /// Audio was dropped from the buffer outside the stream (a frame
+    /// trimmed after a delay spike left it far over target). The excess was
+    /// not drift either: the integral must not have learned from it.
+    pub fn remove_level(&mut self, removed: Duration) {
+        if let Some(l) = &mut self.level {
+            *l = (*l - removed.as_secs_f64()).max(0.0);
+        }
+        self.integral = self.integral.min(0.0);
+    }
+
     /// Smoothed buffer level.
     pub fn level(&self) -> Duration {
         Duration::from_secs_f64(self.level.unwrap_or(0.0).max(0.0))

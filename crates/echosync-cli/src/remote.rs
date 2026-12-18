@@ -8,7 +8,7 @@ use echosync_net::{
 };
 use echosync_proto::RejectReason;
 use std::io::{IsTerminal, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 /// How long a sender looks for receivers on the network.
@@ -30,29 +30,14 @@ pub fn device_name(args: &[String]) -> Result<String> {
     })
 }
 
-/// The address other machines on the LAN most likely reach us at: the one
-/// the OS would use for an outside destination (no packet is sent).
-pub fn local_ip() -> Option<IpAddr> {
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
-}
-
-/// `echosync://HOST:PORT?fp=HEX&pin=DIGITS`: everything a sender needs to
-/// pair, in one string (and in the QR code).
-pub fn pairing_link(addr: SocketAddr, fp: &Fingerprint, pin: &str) -> String {
-    format!("echosync://{addr}?fp={}&pin={pin}", fp.to_hex())
-}
-
 /// Prints the PIN, the link and its QR code.
-pub fn show_pairing(pin: &str, fp: &Fingerprint, port: u16) {
+pub fn show_pairing(pin: &str, link: Option<&str>, fp: &Fingerprint) {
     println!();
     println!("  Pairing open. On the sender, run `echosync send` and enter this PIN:");
     println!();
     println!("        {} {}", &pin[..3], &pin[3..]);
     println!();
-    if let Some(ip) = local_ip() {
-        let link = pairing_link(SocketAddr::new(ip, port), fp, pin);
+    if let Some(link) = link {
         if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
             use qrcode::render::unicode::Dense1x2;
             // Light modules drawn as blocks: reads correctly on dark terminals.
@@ -172,9 +157,30 @@ pub fn resolve_target(arg: Option<&str>, trust: &TrustStore) -> Result<Target> {
         Some(name) => {
             println!("looking for receiver {name:?}...");
             let found = browse(BROWSE_TIME, |d| d.name.eq_ignore_ascii_case(name))?;
-            match found.iter().find(|d| d.name.eq_ignore_ascii_case(name)) {
-                Some(d) => Ok(discovered_target(d)),
-                None => Ok(Target {
+            // Not discovered: a paired receiver of that name may still be
+            // there, just not answering (a phone with its screen off filters
+            // multicast), so try where it was last seen before DNS.
+            let paired = trust
+                .peers()
+                .iter()
+                .filter(|p| p.role == PeerRole::Receiver && p.name.eq_ignore_ascii_case(name))
+                .find_map(|p| p.last_addr.map(|a| (a, p)));
+            match (
+                found.iter().find(|d| d.name.eq_ignore_ascii_case(name)),
+                paired,
+            ) {
+                (Some(d), _) => Ok(discovered_target(d)),
+                (None, Some((addr, p))) => {
+                    println!("not found on the network; trying its last address {addr}");
+                    Ok(Target {
+                        addr,
+                        alternates: Vec::new(),
+                        name: p.name.clone(),
+                        expected: Some(p.fingerprint),
+                        pin: None,
+                    })
+                }
+                (None, None) => Ok(Target {
                     addr: resolve_host(name)?,
                     alternates: Vec::new(),
                     name: name.to_string(),
@@ -393,6 +399,7 @@ pub fn devices(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use echosync_net::pairing_link;
 
     #[test]
     fn links_roundtrip() {
