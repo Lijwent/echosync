@@ -3,11 +3,11 @@
 
 use crate::sending::changed;
 use crate::state::{App, ReceiverRun};
-use crate::{qr_svg, show_window};
+use crate::{pairing, sending};
 use echosync_audio::{open_system_playback, PlaybackConfig};
-use echosync_net::Invite;
+use echosync_net::{Fingerprint, Invite};
 use echosync_proto::StreamConfig;
-use echosync_receiver::{Controls, Event, ReceiverOptions};
+use echosync_receiver::{Controls, Event, PairAtStart, ReceiverOptions};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,10 @@ pub fn start(app: &AppHandle) {
         controls: controls.clone(),
         playing: None,
     });
+    // The pairing panel is open: now there is a PIN to show, too.
+    if inner.pairing.is_some() {
+        controls.open_pairing();
+    }
     drop(inner);
 
     let app2 = app.clone();
@@ -53,6 +57,8 @@ pub fn start(app: &AppHandle) {
             let state = app2.state::<App>();
             let opts = ReceiverOptions {
                 name: state.name.clone(),
+                // Pairing has its own button, with a code for the phone.
+                pair: PairAtStart::Never,
                 ..ReceiverOptions::default()
             };
             let cfg = StreamConfig::default();
@@ -94,6 +100,14 @@ pub fn start(app: &AppHandle) {
     changed(app);
 }
 
+/// Switched on by the user: with nothing paired yet, pairing comes next.
+pub fn switch_on(app: &AppHandle) {
+    start(app);
+    if !app.state::<App>().has_paired_devices() {
+        pairing::start(app);
+    }
+}
+
 pub fn stop(app: &AppHandle) {
     if let Some(r) = app.state::<App>().lock().receiver.take() {
         r.controls.stop();
@@ -107,13 +121,6 @@ pub fn restart(app: &AppHandle) {
     if app.state::<App>().lock().receiver.is_some() {
         stop(app);
         start(app);
-    }
-}
-
-/// A new PIN for a sender to pair with.
-pub fn open_pairing(app: &AppHandle) {
-    if let Some(r) = &app.state::<App>().lock().receiver {
-        r.controls.open_pairing();
     }
 }
 
@@ -131,23 +138,35 @@ pub fn accept_invite(app: &AppHandle, link: &str) -> Result<String, String> {
     Ok(name)
 }
 
-fn set_playing(app: &AppHandle, id: u64, name: Option<String>) {
+fn set_playing(app: &AppHandle, id: u64, from: Option<(String, Fingerprint)>) {
     let state = app.state::<App>();
     let mut inner = state.lock();
+    // The device this PC sends to now sends here: its user reversed the
+    // direction. Both at once would play each other's sound in a loop.
+    let reversed = from.as_ref().is_some_and(|(_, fp)| {
+        let sending_to = inner.sender.as_ref().and_then(|s| s.connected.as_ref());
+        sending_to.is_some_and(|(_, to)| to == fp)
+    });
     if let Some(r) = inner.receiver.as_mut().filter(|r| r.id == id) {
-        r.playing = name;
+        r.playing = from;
     }
     drop(inner);
+    if reversed {
+        sending::stop(app);
+    }
     changed(app);
 }
 
 fn on_event(app: &AppHandle, id: u64, event: Event) {
     match &event {
-        Event::PairingOpen { .. } => show_window(app),
-        Event::Connected { name, .. } => set_playing(app, id, Some(name.clone())),
+        Event::Connected {
+            name, fingerprint, ..
+        } => set_playing(app, id, Some((name.clone(), *fingerprint))),
         Event::Disconnected(_) => set_playing(app, id, None),
+        // Paired by the PIN shown here: the panel has done its job.
         Event::Paired { .. } => {
-            let _ = app.emit("state", ());
+            pairing::stop(app);
+            changed(app);
         }
         _ => {}
     }
@@ -162,16 +181,10 @@ fn receiver_event(event: Event) -> Value {
             format!("Not discoverable on the network ({e}); senders need this PC's address."),
         ),
         Event::Listening { addr, .. } => log("info", format!("Listening on {addr}.")),
-        Event::PairingOpen { pin, link, retry } => json!({
+        Event::PairingOpen { pin, retry, .. } => json!({
             "kind": "pairing",
             "pin": pin,
-            "qr": link.as_deref().map(qr_svg),
-            "link": link,
-            "text": if retry {
-                "Too many wrong PINs: new PIN.".to_string()
-            } else {
-                format!("Pairing open: enter PIN {pin} on the sender.")
-            },
+            "text": retry.then_some("Too many wrong PINs: new PIN."),
         }),
         Event::Paired { name, .. } => json!({
             "kind": "paired",

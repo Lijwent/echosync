@@ -35,8 +35,8 @@ pub struct ReceiverOptions {
     pub mdns: bool,
     /// Accept senders from outside the local network.
     pub allow_any_address: bool,
-    /// Open pairing at start even if senders are already paired.
-    pub pair: bool,
+    /// Open pairing at start (a PIN for a sender to type).
+    pub pair: PairAtStart,
     /// A fixed jitter buffer target instead of following measured jitter.
     pub fixed_buffer: Option<Duration>,
     /// Buffering for each [`PlaybackMode`] the sender may ask for (media
@@ -57,7 +57,7 @@ impl Default for ReceiverOptions {
             name: echosync_net::default_device_name(),
             mdns: true,
             allow_any_address: false,
-            pair: false,
+            pair: PairAtStart::IfUnpaired,
             fixed_buffer: None,
             media: BufferLimits::DESKTOP,
             live: BufferLimits::DESKTOP,
@@ -65,6 +65,17 @@ impl Default for ReceiverOptions {
             duration: None,
         }
     }
+}
+
+/// When [`run`] opens pairing by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairAtStart {
+    Always,
+    /// When no device is paired yet.
+    IfUnpaired,
+    /// Only [`Controls::open_pairing`] does (the apps: their way to pair is
+    /// the phone scanning a code).
+    Never,
 }
 
 impl ReceiverOptions {
@@ -105,6 +116,7 @@ impl BufferLimits {
 pub struct Controls {
     stop: AtomicBool,
     pair: AtomicBool,
+    close_pairing: AtomicBool,
     invite: std::sync::Mutex<Option<Invite>>,
 }
 
@@ -125,6 +137,12 @@ impl Controls {
     /// Opens pairing (a new PIN) for a new sender.
     pub fn open_pairing(&self) {
         self.pair.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends the pairing [`Self::open_pairing`] opened: its PIN stops working.
+    pub fn close_pairing(&self) {
+        self.pair.store(false, Ordering::Relaxed);
+        self.close_pairing.store(true, Ordering::Relaxed);
     }
 
     /// A sender's invite was scanned: let that sender pair with its PIN.
@@ -292,7 +310,12 @@ pub fn run(
         pin,
         retry,
     };
-    if opts.pair || !listener.has_paired_senders() {
+    let pair = match opts.pair {
+        PairAtStart::Always => true,
+        PairAtStart::IfUnpaired => !listener.has_paired_devices(),
+        PairAtStart::Never => false,
+    };
+    if pair {
         let pin = listener.open_pairing();
         on_event(pairing_event(pin, false));
     }
@@ -300,6 +323,9 @@ pub fn run(
     let initial_target = opts.fixed_buffer.unwrap_or(limits.clamp(INITIAL_TARGET));
     let mut stream = Stream::new(&cfg, initial_target, queue_target)?;
     let mut session: Option<Session> = None;
+    // Connected, but silent so far: a sender that only pairs or checks on us
+    // must not interrupt the one playing.
+    let mut waiting: Vec<Session> = Vec::new();
     let mut resampler = Resampler::new(cfg.channels);
     let mut resampled = Vec::with_capacity(stream.frame_len * 2);
     let mut last_tick = Instant::now();
@@ -322,6 +348,9 @@ pub fn run(
     let mut last_refusal: Option<((std::net::IpAddr, String), Instant)> = None;
     let mut last_report = Instant::now();
     while !controls.stopped() && opts.duration.is_none_or(|d| started.elapsed() < d) {
+        if controls.close_pairing.swap(false, Ordering::Relaxed) {
+            listener.close_pairing();
+        }
         if controls.pair.swap(false, Ordering::Relaxed) {
             let pin = listener.open_pairing();
             on_event(pairing_event(pin, false));
@@ -332,26 +361,7 @@ pub fn run(
         }
         while let Some(event) = listener.try_event() {
             match event {
-                ListenerEvent::Connected(s) => {
-                    let p = s.peer().clone();
-                    let replaced = session.replace(s).map(|old| old.peer().name.clone());
-                    on_event(Event::Connected {
-                        name: p.name,
-                        addr: p.addr,
-                        fingerprint: p.fingerprint,
-                        replaced,
-                    });
-                    // A new sender is a new stream: new clock, new timeline,
-                    // media until it says otherwise.
-                    mode = PlaybackMode::Media;
-                    limits = opts.limits(mode);
-                    queue_target = queue_for(limits.queue, device_period);
-                    let target = opts
-                        .fixed_buffer
-                        .unwrap_or(limits.clamp(stream.buffer_target));
-                    stream = Stream::new(&cfg, target, queue_target)?;
-                    last_packet = None;
-                }
+                ListenerEvent::Connected(s) => waiting.push(s),
                 ListenerEvent::Paired { name, fingerprint } => {
                     on_event(Event::Paired { name, fingerprint })
                 }
@@ -372,6 +382,28 @@ pub fn run(
                     on_event(Event::ScanAnnounced { sender, error })
                 }
             }
+        }
+        waiting.retain(|s| s.active() || s.closed().is_none());
+        if let Some(i) = waiting.iter().position(Session::active) {
+            let s = waiting.remove(i);
+            let p = s.peer().clone();
+            let replaced = session.replace(s).map(|old| old.peer().name.clone());
+            on_event(Event::Connected {
+                name: p.name,
+                addr: p.addr,
+                fingerprint: p.fingerprint,
+                replaced,
+            });
+            // A new sender is a new stream: new clock, new timeline,
+            // media until it says otherwise.
+            mode = PlaybackMode::Media;
+            limits = opts.limits(mode);
+            queue_target = queue_for(limits.queue, device_period);
+            let target = opts
+                .fixed_buffer
+                .unwrap_or(limits.clamp(stream.buffer_target));
+            stream = Stream::new(&cfg, target, queue_target)?;
+            last_packet = None;
         }
         if let Some(why) = session.as_ref().and_then(Session::closed) {
             on_event(Event::Disconnected(why));

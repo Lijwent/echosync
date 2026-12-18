@@ -7,10 +7,17 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
 - **Tray menu:** start/stop sending, *Send to* (automatic or a receiver),
   *Mode* (media/live), *Receive on this PC*, open the window, quit. A left
   click opens the window. Closing the window keeps the app in the tray.
-- **Window:** the pairing code (a QR code for the phone app to scan) and a
-  PIN field when a receiver is not paired yet; the receiving side's PIN and
-  code; the output (or the one app) to send from and the output to play
-  to; paired devices (forget); live stats; an activity log.
+- **Window:** the output (or the one app) to send from and the output to
+  play to; paired devices (send, forget); live stats; an activity log.
+- **Pairing:** "Pair a device" (window and tray) shows a QR code, always
+  for the phone to scan, whatever runs and whichever way the sound will go.
+  It opens by itself when sending or receiving starts with nothing paired.
+  Another computer pairs by PIN: the one that receives shows it, under
+  "With another computer".
+- **Direction:** pairing works both ways. "Send" next to a paired device
+  sends to it (it must be receiving). If this PC was playing from that
+  device, it stops sending here: the direction is reversed. Leave "Receive
+  on this PC" on at both ends to switch back and forth.
 - **Settings:** `desktop.json` in the config directory, next to
   `paired.txt` (`ECHOSYNC_CONFIG_DIR` moves both).
 - `--minimized` starts in the tray without the window (for autostart).

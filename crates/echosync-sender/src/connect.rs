@@ -5,8 +5,8 @@
 use crate::{CodeReason, Controls, Event, Host, Result, SendError, Typed};
 use echosync_net::{
     browse, connect, listen_for_scans, local_ip, normalize_pin, random_pin, Browser,
-    ConnectOptions, Discovered, Fingerprint, Identity, Invite, NetError, PeerRole, ScanListener,
-    ScanNotice, Session, TrustStore, DEFAULT_PORT,
+    ConnectOptions, Discovered, Fingerprint, Identity, Invite, NetError, ScanListener, ScanNotice,
+    Session, TrustStore, TrustedPeer, DEFAULT_PORT,
 };
 use echosync_proto::RejectReason;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -115,8 +115,16 @@ fn discovered_target(d: &Discovered) -> Target {
 
 /// Whether a discovered receiver is one we paired with.
 pub fn is_paired(trust: &TrustStore, d: &Discovered) -> bool {
+    d.fingerprint.is_some_and(|fp| trust.is_trusted(&fp))
+}
+
+/// Whether this device has sent to (or paired by connecting to) a
+/// discovered receiver before. With none chosen, these come first: a paired
+/// device that only ever sent to this one is the second choice.
+fn is_known_receiver(trust: &TrustStore, d: &Discovered) -> bool {
     d.fingerprint
-        .is_some_and(|fp| trust.is_trusted(&fp, PeerRole::Receiver))
+        .and_then(|fp| trust.get(&fp))
+        .is_some_and(|p| p.last_addr.is_some())
 }
 
 /// The last known address of a paired receiver (`name`: of that name).
@@ -124,7 +132,6 @@ fn last_seen(trust: &TrustStore, name: Option<&str>) -> Option<Target> {
     trust
         .peers()
         .iter()
-        .filter(|p| p.role == PeerRole::Receiver)
         .filter(|p| name.is_none_or(|n| p.name.eq_ignore_ascii_case(n)))
         .find_map(|p| {
             p.last_addr
@@ -182,8 +189,9 @@ pub(crate) fn resolve_target(
         }
         None => {
             host.event(Event::Looking { name: None });
-            let found = browse(BROWSE_TIME, |d| is_paired(trust, d))?;
-            if let Some(d) = found.iter().find(|d| is_paired(trust, d)) {
+            let found = browse(BROWSE_TIME, |d| is_known_receiver(trust, d))?;
+            let known = found.iter().find(|d| is_known_receiver(trust, d));
+            if let Some(d) = known.or_else(|| found.iter().find(|d| is_paired(trust, d))) {
                 return Ok(Resolved::Target(discovered_target(d)));
             }
             let last = last_seen(trust, None);
@@ -427,8 +435,9 @@ impl Connector<'_> {
     }
 
     /// A receiver scanned the code (it said so, or a check found out): asks
-    /// the host, then pairs. `None` if turned down (added to `declined`) or
-    /// failed.
+    /// the host (unless it is paired already: the other side may have
+    /// forgotten us), then pairs. `None` if turned down (added to
+    /// `declined`) or failed.
     fn scanned_by(
         &mut self,
         target: Target,
@@ -437,7 +446,7 @@ impl Connector<'_> {
         declined: &mut Vec<Fingerprint>,
     ) -> Option<(Target, Session)> {
         let fp = target.expected?;
-        if !self.host.confirm_pairing(&target.name, &fp) {
+        if !self.trust.is_trusted(&fp) && !self.host.confirm_pairing(&target.name, &fp) {
             // Until the code changes: it still holds this one.
             declined.push(fp);
             return None;
@@ -461,11 +470,16 @@ impl Connector<'_> {
     /// costs them no PIN attempt); a paired one that appears is connected to
     /// directly. A PIN typed in pairs with the receiver showing it, when
     /// there is only one.
-    pub fn pair_by_code(&mut self) -> Result<(Target, Session)> {
+    ///
+    /// `reason` is why the code is shown. For [`CodeReason::Pairing`], paired
+    /// receivers that come online are left alone: the user asked for a new
+    /// device, not for a connection.
+    pub fn pair_by_code(&mut self, reason: CodeReason) -> Result<(Target, Session)> {
+        let pair_only = reason == CodeReason::Pairing;
         let opts = self.options();
         let interactive = self.host.interactive();
         let mut code = PairingCode::new(self.id, &self.name, self.host);
-        code.show(CodeReason::NoPairedReceiver, self.host);
+        code.show(reason, self.host);
         let mut browser = Browser::start()?;
         let mut declined: Vec<Fingerprint> = Vec::new();
         let started = Instant::now();
@@ -484,7 +498,8 @@ impl Connector<'_> {
             browser.next(Duration::from_millis(100));
             if interactive {
                 if let Typed::Line(line) = self.host.typed(Duration::ZERO) {
-                    if let Some(r) = self.typed_pin(&opts, &browser.poll(), &line) {
+                    let found = self.others(&mut browser);
+                    if let Some(r) = self.typed_pin(&opts, &found, &line) {
                         return Ok(r);
                     }
                 }
@@ -494,11 +509,11 @@ impl Connector<'_> {
                     continue;
                 }
                 let target = reported_target(&n);
-                if self.trust.is_trusted(&n.fingerprint, PeerRole::Receiver) {
+                if !pair_only && self.trust.is_trusted(&n.fingerprint) {
                     if let Ok(s) = connect_any(self.id, self.trust, &target, &opts, None) {
                         return Ok((target, s));
                     }
-                    continue;
+                    // It forgot us: pair again, below.
                 }
                 if let Some(r) = self.scanned_by(target, &opts, &code, &mut declined) {
                     return Ok(r);
@@ -508,13 +523,16 @@ impl Connector<'_> {
                 continue;
             }
             last_check = Instant::now();
-            for d in browser.poll() {
+            for d in self.others(&mut browser) {
                 let Some(fp) = d.fingerprint else { continue };
                 if declined.contains(&fp) {
                     continue;
                 }
                 let mut target = discovered_target(&d);
                 if is_paired(self.trust, &d) {
+                    if pair_only {
+                        continue;
+                    }
                     // A paired receiver came online: no pairing needed.
                     if let Ok(s) = connect_any(self.id, self.trust, &target, &opts, None) {
                         self.host.event(Event::FoundPaired {
@@ -525,8 +543,9 @@ impl Connector<'_> {
                     continue;
                 }
                 match probe(self.id, self.trust, &target, &opts, &code)? {
-                    Probe::NotYet => {}
-                    Probe::Connected(s) => return Ok((target, *s)),
+                    // Connected: it still trusts us, but this device forgot
+                    // it. Only a scan pairs them again.
+                    Probe::NotYet | Probe::Connected(_) => {}
                     Probe::Scanned => {
                         target.expected = Some(fp);
                         if let Some(r) = self.scanned_by(target, &opts, &code, &mut declined) {
@@ -536,6 +555,13 @@ impl Connector<'_> {
                 }
             }
         }
+    }
+
+    /// The receivers on the network, without this device's own.
+    fn others(&self, browser: &mut Browser) -> Vec<Discovered> {
+        let mut found = browser.poll();
+        found.retain(|d| d.fingerprint != Some(self.id.fingerprint));
+        found
     }
 
     /// A line typed while [`Self::pair_by_code`] waits: a PIN pairs with the
@@ -634,7 +660,16 @@ impl Connector<'_> {
                     last_check = Instant::now();
                     match probe(self.id, self.trust, target, opts, code)? {
                         Probe::NotYet => {}
-                        Probe::Connected(s) => return Ok(Waited::Connected(s)),
+                        Probe::Connected(s) => {
+                            // The user picked it by name: trusted again.
+                            let p = s.peer();
+                            self.trust.pin(TrustedPeer {
+                                fingerprint: p.fingerprint,
+                                name: p.name.clone(),
+                                last_addr: Some(p.addr),
+                            })?;
+                            return Ok(Waited::Connected(s));
+                        }
                         Probe::Scanned => scanned = Some(target.clone()),
                     }
                 }
@@ -713,7 +748,64 @@ impl Connector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use echosync_net::pairing_link;
+    use echosync_net::{listen, pairing_link, ListenOptions, ListenerEvent};
+
+    /// Scans the code as the phone app does.
+    struct Scanner<'a>(&'a echosync_net::Listener);
+    impl Host for Scanner<'_> {
+        fn event(&mut self, e: Event) {
+            if let Event::PairingCode { link, reason, .. } = e {
+                assert_eq!(reason, CodeReason::Pairing);
+                let invite = Invite::parse(&link).unwrap();
+                self.0.accept_invite(&invite);
+                self.0.announce_scan(&invite);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_pairs_without_streaming() {
+        let phone = Identity::generate().unwrap();
+        let listener = listen(
+            &phone,
+            TrustStore::in_memory(),
+            ListenOptions {
+                bind: "0.0.0.0:0".parse().unwrap(),
+                name: "phone".into(),
+                allow_any_address: true,
+            },
+        )
+        .unwrap();
+        let id = Identity::generate().unwrap();
+        let mut trust = TrustStore::in_memory();
+        let peer = crate::pair(
+            "PC",
+            &id,
+            &mut trust,
+            &Controls::new(),
+            &mut Scanner(&listener),
+        )
+        .unwrap()
+        .expect("not stopped");
+        assert_eq!(peer.fingerprint, phone.fingerprint);
+        assert!(peer.newly_paired);
+        assert!(trust.is_trusted(&phone.fingerprint));
+        assert!(listener.has_paired_devices());
+        // The phone sees a session that ends without a word.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let s = loop {
+            assert!(Instant::now() < deadline, "no session");
+            match listener.try_event() {
+                Some(ListenerEvent::Connected(s)) => break s,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        while s.closed().is_none() {
+            assert!(Instant::now() < deadline, "session still open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!s.active());
+    }
 
     struct Quiet;
     impl Host for Quiet {

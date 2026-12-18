@@ -23,6 +23,46 @@
 
   <div id="error" class="banner" hidden></div>
 
+  <!-- Shown by "Pair a device", and by a sender with nothing to send to. -->
+  <section class="card" id="pairing" hidden>
+    <div class="row head">
+      <h2>Pair a device</h2>
+      <button type="button" id="pairing-close">Cancel</button>
+    </div>
+    <div class="confirm" id="confirm" hidden>
+      <p id="confirm-text"></p>
+      <div class="row">
+        <button type="button" class="primary" id="confirm-yes">Pair</button>
+        <button type="button" id="confirm-no">Not now</button>
+      </div>
+    </div>
+    <div class="pairing">
+      <p id="pairing-text"></p>
+      <div class="qr" id="pairing-qr"></div>
+      <p class="muted small" id="pairing-note"></p>
+    </div>
+    <details id="other-computer">
+      <summary>With another computer</summary>
+      <div id="own-pin" hidden>
+        <p>Type this PIN on the other computer:</p>
+        <p class="pin" id="receive-pin"></p>
+      </div>
+      <p class="muted" id="no-own-pin">One of the two shows a PIN: turn on
+        "Receive on this PC" on either, and choose "Pair a device" there.</p>
+      <form id="pin-form" class="row">
+        <input id="pin" inputmode="numeric" autocomplete="off" maxlength="7"
+               placeholder="PIN shown on the other computer" aria-label="PIN">
+        <button type="submit">Pair</button>
+      </form>
+      <form id="invite-form" class="row" hidden>
+        <input id="invite" autocomplete="off" placeholder="Or paste its link (echosync://pair?…)"
+               aria-label="The other computer's pairing link">
+        <button type="submit">Accept</button>
+      </form>
+      <p class="hint" id="pin-message" hidden></p>
+    </details>
+  </section>
+
   <section class="card" id="send">
     <div class="row head">
       <h2>Send this PC's audio</h2>
@@ -46,26 +86,6 @@
     <button type="button" class="primary" id="send-toggle">Start sending</button>
     <p class="status" id="send-status"></p>
     <dl class="stats" id="send-stats" hidden></dl>
-
-    <div class="pairing" id="send-pairing" hidden>
-      <p id="send-pairing-text"></p>
-      <div class="qr" id="send-qr"></div>
-      <p class="muted small" id="send-qr-note"></p>
-      <form id="pin-form" class="row">
-        <input id="pin" inputmode="numeric" autocomplete="off" maxlength="7"
-               placeholder="PIN shown on the receiver" aria-label="PIN">
-        <button type="submit">Pair</button>
-      </form>
-      <p class="hint" id="pin-message" hidden></p>
-    </div>
-
-    <div class="confirm" id="confirm" hidden>
-      <p id="confirm-text"></p>
-      <div class="row">
-        <button type="button" class="primary" id="confirm-yes">Pair</button>
-        <button type="button" id="confirm-no">Not now</button>
-      </div>
-    </div>
   </section>
 
   <section class="card" id="receive">
@@ -82,27 +102,16 @@
     </label>
     <p class="status" id="receive-status">Off</p>
     <dl class="stats" id="receive-stats" hidden></dl>
-    <div class="pairing" id="receive-pairing" hidden>
-      <p>On the sender, enter this PIN:</p>
-      <p class="pin" id="receive-pin"></p>
-      <div class="qr" id="receive-qr"></div>
-      <p class="muted small">or run there: <code id="receive-link"></code></p>
-    </div>
-    <div class="receive-actions" id="receive-actions" hidden>
-      <button type="button" id="open-pairing">Pair a new sender</button>
-      <form id="invite-form" class="row">
-        <input id="invite" autocomplete="off" placeholder="Paste a sender's code (echosync://pair?…)"
-               aria-label="A sender's code">
-        <button type="submit">Accept</button>
-      </form>
-    </div>
     <label class="check">
       <input type="checkbox" id="receive-on-start"> Receive when EchoSync starts
     </label>
   </section>
 
   <section class="card">
-    <h2>Paired devices</h2>
+    <div class="row head">
+      <h2>Paired devices</h2>
+      <button type="button" id="start-pairing">Pair a device</button>
+    </div>
     <ul class="devices" id="devices"></ul>
   </section>
 

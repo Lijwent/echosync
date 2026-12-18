@@ -3,9 +3,11 @@
 //! like a phone's dozing Wi-Fi.
 
 use echosync_audio::{open_null_playback, PlaybackConfig};
-use echosync_net::{audio_send_buffer, connect, ConnectOptions, Identity, Session, TrustStore};
+use echosync_net::{
+    audio_send_buffer, connect, ConnectOptions, Identity, Invite, Session, TrustStore,
+};
 use echosync_proto::{AudioHeader, Codec, Control, PlaybackMode};
-use echosync_receiver::{run, BufferLimits, Controls, Event, ReceiverOptions, Status};
+use echosync_receiver::{run, BufferLimits, Controls, Event, PairAtStart, ReceiverOptions, Status};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -39,7 +41,7 @@ impl Harness {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 name: "test receiver".into(),
                 mdns: false,
-                pair: true,
+                pair: PairAtStart::Always,
                 media,
                 live,
                 ..ReceiverOptions::default()
@@ -218,4 +220,43 @@ fn a_hole_in_the_arrivals_is_not_clock_drift() {
         "level {} ms after the hole",
         last.level_ms
     );
+}
+
+#[test]
+fn pairing_another_device_does_not_interrupt_the_stream() {
+    let mut h = Harness::start(LIVE, LIVE);
+    h.stream_for(1.0);
+    // Another device's code is scanned here; it pairs and leaves.
+    let id = Identity::generate().unwrap();
+    let invite = Invite {
+        fingerprint: id.fingerprint,
+        pin: "135790".into(),
+        name: "other PC".into(),
+        addrs: vec![],
+    };
+    h.controls.accept_invite(invite.clone());
+    h.stream_for(0.2);
+    let s = connect(
+        &id,
+        &mut TrustStore::in_memory(),
+        h.session.peer().addr,
+        &ConnectOptions {
+            name: invite.name,
+            pin: Some(invite.pin),
+            expected: None,
+            probe: false,
+            timeout: Duration::from_secs(5),
+            send_buffer: audio_send_buffer(1_536_000, ms(FRAME_MS)),
+        },
+    )
+    .unwrap();
+    assert!(s.peer().newly_paired);
+    drop(s);
+    let before = h.session.closed();
+    let status = h.stream_for(2.5);
+    assert_eq!(before, None);
+    assert_eq!(h.session.closed(), None, "the first sender was replaced");
+    // Still counting the first sender's packets: a replaced stream restarts.
+    let last = status.last().expect("status reports");
+    assert!(last.received > 500, "{last:?}");
 }

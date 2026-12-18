@@ -78,11 +78,7 @@ function render() {
   const pill = $("send-pill");
   pill.textContent = !s.sending ? "Off" : s.sendingTo ? "Sending" : "Connecting";
   pill.className = "pill" + (!s.sending ? "" : s.sendingTo ? " on" : " wait");
-  if (!s.sending) {
-    show($("send-stats"), false);
-    show($("send-pairing"), false);
-    show($("confirm"), false);
-  }
+  if (!s.sending) show($("send-stats"), false);
   if (s.sending && s.sendingTo) {
     $("send-status").textContent = `Sending to ${s.sendingTo}.`;
   } else if (!s.sending && !$("send-status").dataset.sticky) {
@@ -91,9 +87,9 @@ function render() {
 
   $("receive-toggle").checked = s.receiving;
   $("receive-on-start").checked = s.settings.receive_on_start;
-  show($("receive-actions"), s.receiving);
+  show($("invite-form"), s.receiving);
   if (!s.receiving) {
-    show($("receive-pairing"), false);
+    showOwnPin(null);
     show($("receive-stats"), false);
     if (!$("receive-status").dataset.sticky) $("receive-status").textContent = "Off";
   } else {
@@ -162,25 +158,38 @@ function renderDevices(paired) {
   if (!paired.length) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = "None yet. Start sending to pair a receiver (the phone app scans this PC's code).";
+    li.textContent = "None yet. \"Pair a device\" shows a code for the phone app to scan. "
+      + "Paired once, sound can go either way.";
     list.replaceChildren(li);
     return;
   }
   list.replaceChildren(...paired.map((p) => {
     const li = document.createElement("li");
-    // Only receivers advertise themselves: a sender has no dot.
+    // Only devices that are receiving advertise themselves.
     const dot = document.createElement("span");
     dot.className = "dot" + (p.online ? " online" : "");
-    dot.title = p.online ? "On the network" : "Not seen on the network";
-    if (p.role !== "receiver") dot.style.visibility = "hidden";
+    dot.title = p.online ? "Receiving: can be sent to" : "Not receiving now";
     const name = document.createElement("div");
     name.className = "name";
     const b = document.createElement("b");
     b.textContent = p.name;
     const small = document.createElement("span");
     small.className = "muted small";
-    small.textContent = `${p.role} · ${p.short}`;
+    small.textContent = p.sendingTo ? "Sending to it"
+      : p.playingFrom ? "Playing from it" : p.short;
     name.append(b, small);
+    // Also reverses the direction: the other side stops when this connects.
+    const send = document.createElement("button");
+    send.type = "button";
+    send.textContent = "Send";
+    send.title = p.online || p.sendingTo ? `Send this PC's audio to ${p.name}`
+      : `${p.name} is not receiving now: start receiving there first`;
+    send.disabled = p.sendingTo;
+    send.addEventListener("click", () => {
+      delete $("send-status").dataset.sticky;
+      error("");
+      invoke("send_to", { name: p.name });
+    });
     const forget = document.createElement("button");
     forget.type = "button";
     forget.textContent = "Forget";
@@ -200,15 +209,74 @@ function renderDevices(paired) {
       }
       refresh();
     });
-    li.append(dot, name, forget);
+    li.append(dot, name, send, forget);
     return li;
   }));
+}
+
+// ---- pairing panel -------------------------------------------------------
+
+function showOwnPin(pin) {
+  $("receive-pin").textContent = pin ? `${pin.slice(0, 3)} ${pin.slice(3)}` : "";
+  show($("own-pin"), !!pin);
+  show($("no-own-pin"), !pin);
+}
+
+function closePairing() {
+  show($("pairing"), false);
+  show($("confirm"), false);
+  show($("pin-message"), false);
+  $("pin").value = "";
+  $("other-computer").open = false;
+  showOwnPin(null);
+}
+
+/** Events of "Pair a device", and of a sender that needs pairing. */
+function onPairing(e) {
+  const panel = $("pairing");
+  switch (e.kind) {
+    case "code": {
+      // A renewed code keeps the instructions of the first.
+      if (!e.renewed) $("pairing-text").textContent = e.text;
+      $("pairing-qr").innerHTML = e.qr;
+      $("pairing-qr").title = e.link;
+      $("pairing-note").textContent = `The code changes every ${e.minutes} minutes.`;
+      const opening = panel.hidden;
+      show(panel, true);
+      if (opening) panel.scrollIntoView({ block: "start" });
+      break;
+    }
+    case "pin-rejected":
+      $("pin-message").textContent = e.text;
+      show($("pin-message"), true);
+      $("other-computer").open = true;
+      $("pin").select();
+      break;
+    case "confirm":
+      $("confirm-text").textContent =
+        `${e.receiver} (${e.fingerprint}) scanned this PC's code. Pair with it?`;
+      show($("confirm"), true);
+      $("confirm-yes").focus();
+      panel.scrollIntoView({ block: "start" });
+      break;
+  }
+}
+
+function onPairingRun(e) {
+  if (e.text) log(e.text);
+  onPairing(e);
+  if (e.kind === "paired" || e.kind === "stopped") {
+    closePairing();
+    if (e.error) error(`Pairing failed: ${e.error}`);
+    refresh();
+  }
 }
 
 // ---- sender events -------------------------------------------------------
 
 function onSender(e) {
   if (e.text) log(e.text);
+  onPairing(e);
   const status = $("send-status");
   switch (e.kind) {
     case "connecting":
@@ -216,31 +284,11 @@ function onSender(e) {
       status.textContent = e.text;
       break;
     case "code":
-      $("send-pairing-text").textContent = e.text;
-      $("send-qr").innerHTML = e.qr;
-      $("send-qr").title = e.link;
-      $("send-qr-note").textContent = `The code changes every ${e.minutes} minutes.`;
-      show($("pin-message"), false);
-      show($("send-pairing"), true);
-      break;
-    case "not-paired":
-    case "pin-prompt":
-      show($("send-pairing"), true);
-      $("pin").focus();
-      break;
-    case "pin-rejected":
-      $("pin-message").textContent = e.text;
-      show($("pin-message"), true);
-      $("pin").select();
-      break;
-    case "confirm":
-      $("confirm-text").textContent =
-        `${e.receiver} (${e.fingerprint}) scanned this PC's code. Pair with it?`;
-      show($("confirm"), true);
+      status.textContent = "Waiting for a device to pair.";
       break;
     case "connected":
-      show($("send-pairing"), false);
-      show($("confirm"), false);
+      // A separate "Pair a device" may be open meanwhile: leave it.
+      if (!state.pairing) closePairing();
       status.textContent = e.text;
       error("");
       break;
@@ -257,8 +305,7 @@ function onSender(e) {
       break;
     }
     case "stopped":
-      show($("send-pairing"), false);
-      show($("confirm"), false);
+      if (!state.pairing) closePairing();
       show($("send-stats"), false);
       if (e.error) {
         status.textContent = e.error;
@@ -279,13 +326,9 @@ function onReceiver(e) {
   if (e.text && e.kind !== "ignore") log(e.text);
   switch (e.kind) {
     case "pairing":
-      $("receive-pin").textContent = `${e.pin.slice(0, 3)} ${e.pin.slice(3)}`;
-      $("receive-qr").innerHTML = e.qr || "";
-      $("receive-link").textContent = e.link ? `echosync send '${e.link}'` : "";
-      show($("receive-pairing"), true);
+      showOwnPin(e.pin);
       break;
     case "paired":
-      show($("receive-pairing"), false);
       refresh();
       break;
     case "status":
@@ -302,7 +345,7 @@ function onReceiver(e) {
       show($("receive-stats"), false);
       break;
     case "stopped": {
-      show($("receive-pairing"), false);
+      showOwnPin(null);
       show($("receive-stats"), false);
       const st = $("receive-status");
       if (e.error) {
@@ -367,7 +410,11 @@ $("receive-on-start").addEventListener("change", (ev) => {
   invoke("set_receive_on_start", { on: ev.target.checked });
 });
 
-$("open-pairing").addEventListener("click", () => invoke("open_pairing"));
+$("start-pairing").addEventListener("click", () => {
+  error("");
+  invoke("start_pairing");
+});
+$("pairing-close").addEventListener("click", () => invoke("stop_pairing"));
 
 $("invite-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -385,6 +432,7 @@ $("invite-form").addEventListener("submit", async (ev) => {
 listen("state", refresh);
 listen("sender", (ev) => onSender(ev.payload));
 listen("receiver", (ev) => onReceiver(ev.payload));
+listen("pairing", (ev) => onPairingRun(ev.payload));
 listen("error", (ev) => error(ev.payload));
 refresh();
 

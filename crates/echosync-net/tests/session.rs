@@ -79,13 +79,13 @@ fn pair_then_reconnect_without_pin() {
     let s = connect(&sid, &mut trust, addr, &opts(Some(&pin))).unwrap();
     assert!(s.peer().newly_paired);
     assert_eq!(s.peer().name, "test receiver");
-    assert!(trust.is_trusted(&rid.fingerprint, PeerRole::Receiver));
+    assert!(trust.is_trusted(&rid.fingerprint));
     let ListenerEvent::Connected(r) = next_outcome(&l) else {
         panic!("expected a session")
     };
     assert_eq!(r.peer().fingerprint, sid.fingerprint);
     assert!(l.pairing_pin().is_none(), "window closes after pairing");
-    assert!(l.has_paired_senders());
+    assert!(l.has_paired_devices());
 
     // Audio one way, control both ways.
     let max = s.max_datagram_size().unwrap();
@@ -169,7 +169,7 @@ fn pair_through_a_scanned_invite() {
     }
     let s = connect(&sid, &mut trust, addr, &opts(Some(&invite.pin))).unwrap();
     assert!(s.peer().newly_paired);
-    assert!(trust.is_trusted(&rid.fingerprint, PeerRole::Receiver));
+    assert!(trust.is_trusted(&rid.fingerprint));
     assert!(l.pairing_pin().is_none(), "window closes after pairing");
     drop(s);
 
@@ -355,12 +355,13 @@ fn unknown_sender_is_refused_even_if_it_pinned_the_receiver() {
     let sid = Identity::generate().unwrap();
     // The sender trusts the receiver, but the receiver never paired with it.
     let mut trust = TrustStore::in_memory();
-    trust.upsert(TrustedPeer {
-        fingerprint: rid.fingerprint,
-        role: PeerRole::Receiver,
-        name: "x".into(),
-        last_addr: None,
-    });
+    trust
+        .pin(TrustedPeer {
+            fingerprint: rid.fingerprint,
+            name: "x".into(),
+            last_addr: None,
+        })
+        .unwrap();
     match connect(&sid, &mut trust, l.local_addr(), &opts(None)) {
         Err(NetError::Rejected(RejectReason::NotPaired)) => {}
         other => panic!("{:?}", other.err()),
@@ -377,4 +378,40 @@ fn expected_fingerprint_is_enforced() {
         Err(NetError::FingerprintMismatch { .. }) => {}
         other => panic!("{:?}", other.err()),
     }
+}
+
+#[test]
+fn pairing_works_in_both_directions() {
+    // Two devices, each able to send and to receive, each with its file.
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pa, pb) = (da.path().join(TRUST_FILE), db.path().join(TRUST_FILE));
+    let (ida, la) = receiver(TrustStore::load(&pa).unwrap());
+    let (idb, lb) = receiver(TrustStore::load(&pb).unwrap());
+
+    // A pairs with B, sending to it.
+    let pin = lb.open_pairing();
+    let mut ta = TrustStore::load(&pa).unwrap();
+    drop(connect(&ida, &mut ta, lb.local_addr(), &opts(Some(&pin))).unwrap());
+
+    // The other way round, without a PIN: A's listener was started before
+    // the pairing and did not see it happen.
+    let mut tb = TrustStore::load(&pb).unwrap();
+    let s = connect(&idb, &mut tb, la.local_addr(), &opts(None)).unwrap();
+    assert!(!s.peer().newly_paired);
+    drop(s);
+
+    // Forgotten on A: refused at once, without restarting A's listener.
+    assert_eq!(ta.forget(&idb.fingerprint.to_hex()).unwrap(), 1);
+    match connect(&idb, &mut tb, la.local_addr(), &opts(None)) {
+        Err(NetError::Rejected(RejectReason::NotPaired)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    // B still trusts A, but a check from A does not pair it again.
+    let probe = ConnectOptions {
+        probe: true,
+        ..opts(None)
+    };
+    connect(&ida, &mut ta, lb.local_addr(), &probe).unwrap();
+    assert!(ta.peers().is_empty());
+    assert!(TrustStore::load(&pa).unwrap().peers().is_empty());
 }

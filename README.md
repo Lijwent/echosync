@@ -62,8 +62,8 @@ sudo dnf install cmake pkgconf clang-devel pipewire-devel                       
 cargo test
 
 # Receiver: plays on the default output (--output none: discard, for headless tests).
-# It is discoverable on the LAN and, until a sender is paired (or with --pair),
-# shows a 6-digit PIN, a QR code and an echosync:// link.
+# It is discoverable on the LAN and, until a device is paired (or with --pair),
+# shows a 6-digit PIN and an echosync:// link for another computer.
 cargo run -p echosync-cli -- receive
 cargo run -p echosync-cli -- receive --name "Living room" --pair
 cargo run -p echosync-cli -- receive --buffer-ms 60 --queue-ms 20 --device "Headphones"
@@ -84,6 +84,10 @@ cargo run -p echosync-cli -- apps                              # the apps playin
 cargo run -p echosync-cli -- send --app firefox.exe            # only that app (Linux: --app firefox)
 cargo run -p echosync-cli -- send --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
 cargo run -p echosync-cli -- send --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
+
+# Pair a phone without sending anything: it scans the code shown ("Pair a device"
+# in the app). Pairing works both ways: either device may then send to the other.
+cargo run -p echosync-cli -- pair
 
 # Receivers on the network, and this device's paired devices
 cargo run -p echosync-cli -- discover

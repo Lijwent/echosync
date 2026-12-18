@@ -17,6 +17,7 @@
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
+//!   echosync pair [--name NAME]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync outputs
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("send") => send(&args[1..]),
         Some("receive") => receive(&args[1..]),
+        Some("pair") => remote::pair(&args[1..]),
         Some("discover") => remote::discover(&args[1..]),
         Some("devices") => remote::devices(&args[1..]),
         Some("outputs") => outputs(),
@@ -68,6 +70,7 @@ fn main() -> ExitCode {
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
+                 echosync pair [--name NAME]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync outputs\n  \
@@ -261,7 +264,7 @@ fn capture(args: &[String]) -> Result<()> {
 }
 
 fn receive(args: &[String]) -> Result<()> {
-    use echosync_receiver::{BufferLimits, Controls, Event, ReceiverOptions};
+    use echosync_receiver::{BufferLimits, Controls, Event, PairAtStart, ReceiverOptions};
     let bind: std::net::SocketAddr =
         opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
     // Jitter buffer: "auto" follows measured network jitter within
@@ -299,7 +302,11 @@ fn receive(args: &[String]) -> Result<()> {
         name: remote::device_name(args)?,
         mdns: !flag(args, "--no-mdns"),
         allow_any_address: flag(args, "--allow-any-address"),
-        pair: flag(args, "--pair"),
+        pair: if flag(args, "--pair") {
+            PairAtStart::Always
+        } else {
+            PairAtStart::IfUnpaired
+        },
         fixed_buffer,
         media,
         live,

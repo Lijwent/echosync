@@ -1,6 +1,6 @@
 //! What the app knows: its settings, what runs, and the receivers around.
 
-use echosync_net::{Fingerprint, Identity, PeerRole, TrustStore, TRUST_FILE};
+use echosync_net::{Fingerprint, Identity, TrustStore, TRUST_FILE};
 use echosync_proto::PlaybackMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,7 +63,7 @@ impl Settings {
     }
 }
 
-/// What the window sends to a running sender.
+/// What the window sends to a running sender or pairing.
 pub enum UiInput {
     Pin(String),
     Confirm(bool),
@@ -75,14 +75,23 @@ pub struct SenderRun {
     pub controls: Arc<echosync_sender::Controls>,
     pub input: mpsc::Sender<UiInput>,
     /// The receiver streamed to, once connected.
-    pub connected: Option<String>,
+    pub connected: Option<(String, Fingerprint)>,
+    /// Showing the code, waiting to be paired.
+    pub pairing: bool,
+}
+
+/// "Pair a device" (see `pairing.rs`).
+pub struct PairingRun {
+    pub id: u64,
+    pub controls: Arc<echosync_sender::Controls>,
+    pub input: mpsc::Sender<UiInput>,
 }
 
 pub struct ReceiverRun {
     pub id: u64,
     pub controls: Arc<echosync_receiver::Controls>,
     /// The sender playing, if any.
-    pub playing: Option<String>,
+    pub playing: Option<(String, Fingerprint)>,
 }
 
 /// A receiver seen on the network.
@@ -98,6 +107,7 @@ pub struct Inner {
     pub settings: Settings,
     pub sender: Option<SenderRun>,
     pub receiver: Option<ReceiverRun>,
+    pub pairing: Option<PairingRun>,
     pub found: Vec<Found>,
     /// Set once the latest receiver thread has let go of the port.
     pub last_receiver: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -143,21 +153,21 @@ impl App {
         TrustStore::load(&self.dir.join(TRUST_FILE)).map_err(|e| e.to_string())
     }
 
-    /// Paired receivers first, then the others, by name; each name once.
-    /// The receivers to offer in "Send to": seen on the network or paired.
+    /// Whether any device is paired with this one.
+    pub fn has_paired_devices(&self) -> bool {
+        self.trust().is_ok_and(|t| !t.peers().is_empty())
+    }
+
+    /// The devices to offer in "Send to": paired, or seen on the network.
+    /// Paired ones first, then the others, by name; each name once.
     pub fn receivers(&self, inner: &Inner) -> Vec<(String, bool)> {
         let mut list: Vec<(String, bool)> = Vec::new();
         let paired = self.trust().map(|t| t.peers().to_vec()).unwrap_or_default();
-        let paired_names = paired
-            .iter()
-            .filter(|p| p.role == PeerRole::Receiver)
-            .map(|p| p.name.clone());
+        let paired_names = paired.iter().map(|p| p.name.clone());
         let seen = inner.found.iter().map(|f| f.name.clone());
         for name in paired_names.chain(seen) {
             if !list.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-                let is_paired = paired
-                    .iter()
-                    .any(|p| p.role == PeerRole::Receiver && p.name.eq_ignore_ascii_case(&name));
+                let is_paired = paired.iter().any(|p| p.name.eq_ignore_ascii_case(&name));
                 list.push((name, is_paired));
             }
         }
@@ -175,12 +185,12 @@ impl App {
             .unwrap_or_default()
             .iter()
             .map(|p| {
+                let sending = inner.sender.as_ref().and_then(|s| s.connected.as_ref());
+                let playing = inner.receiver.as_ref().and_then(|r| r.playing.as_ref());
                 json!({
                     "name": p.name,
-                    "role": match p.role {
-                        PeerRole::Receiver => "receiver",
-                        PeerRole::Sender => "sender",
-                    },
+                    "sendingTo": sending.is_some_and(|(_, f)| *f == p.fingerprint),
+                    "playingFrom": playing.is_some_and(|(_, f)| *f == p.fingerprint),
                     "fingerprint": p.fingerprint.to_string(),
                     "short": p.fingerprint.short(),
                     "online": inner.found.iter().any(|f| f.fingerprint == Some(p.fingerprint)),
@@ -204,9 +214,10 @@ impl App {
             "configDir": self.dir.display().to_string(),
             "settings": inner.settings,
             "sending": inner.sender.is_some(),
-            "sendingTo": inner.sender.as_ref().and_then(|s| s.connected.clone()),
+            "sendingTo": inner.sender.as_ref().and_then(|s| s.connected.as_ref()).map(|c| &c.0),
             "receiving": inner.receiver.is_some(),
-            "playingFrom": inner.receiver.as_ref().and_then(|r| r.playing.clone()),
+            "playingFrom": inner.receiver.as_ref().and_then(|r| r.playing.as_ref()).map(|p| &p.0),
+            "pairing": inner.pairing.is_some(),
             "receivers": receivers,
             "paired": paired,
             "trustError": trust.err(),

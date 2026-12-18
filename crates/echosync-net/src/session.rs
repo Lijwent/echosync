@@ -2,13 +2,11 @@
 //! API for the audio loops.
 
 use crate::pairing::{random_pin, PakeStart, Side};
-use crate::{
-    is_local_address, tls, Fingerprint, Identity, NetError, PeerRole, TrustStore, TrustedPeer,
-};
+use crate::{is_local_address, tls, Fingerprint, Identity, NetError, TrustStore, TrustedPeer};
 use bytes::Bytes;
 use echosync_proto::{encode_control, Control, ControlDecoder, RejectReason, CONTROL_VERSION};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -103,6 +101,8 @@ pub struct Session {
     datagrams_queued: AtomicU64,
     /// Longest gap between two received datagrams, in µs, since last taken.
     datagram_gap_us: Arc<AtomicU64>,
+    /// The peer sent a control message or audio after the setup.
+    active: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -126,7 +126,9 @@ impl Session {
             }
             let _ = send.finish();
         });
+        let active = Arc::new(AtomicBool::new(false));
         let c = conn.clone();
+        let a = active.clone();
         rt().spawn(async move {
             let mut buf = [0u8; 2048];
             loop {
@@ -136,6 +138,7 @@ impl Session {
                             if in_tx.send(m).is_err() {
                                 return;
                             }
+                            a.store(true, Ordering::Release);
                         }
                         Ok(None) => break,
                         Err(_) => {
@@ -153,6 +156,7 @@ impl Session {
         let c = conn.clone();
         let datagram_gap_us = Arc::new(AtomicU64::new(0));
         let gap = datagram_gap_us.clone();
+        let a = active.clone();
         rt().spawn(async move {
             let mut last: Option<std::time::Instant> = None;
             while let Ok(d) = c.read_datagram().await {
@@ -164,6 +168,7 @@ impl Session {
                 if audio_tx.send(d).is_err() {
                     return;
                 }
+                a.store(true, Ordering::Release);
             }
         });
         Self {
@@ -175,7 +180,15 @@ impl Session {
             audio_rx,
             datagrams_queued: AtomicU64::new(0),
             datagram_gap_us,
+            active,
         }
+    }
+
+    /// Whether the peer sent anything since the session was set up. A sender
+    /// that only pairs, or checks whether its code was scanned, connects and
+    /// leaves without a word; one that streams announces its stream at once.
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     /// The longest gap between two audio datagrams as the network thread
@@ -334,7 +347,9 @@ pub struct LinkStats {
 }
 
 /// Connects to a receiver: TLS, then pairing (with a PIN) or the pinned
-/// fingerprint check. On success, the receiver is (re)saved in `trust`.
+/// fingerprint check. On success, the receiver is (re)saved in `trust`,
+/// except that a [`ConnectOptions::probe`] never adds one: a device this one
+/// has forgotten may still trust it, but is only paired again on purpose.
 pub fn connect(
     identity: &Identity,
     trust: &mut TrustStore,
@@ -398,7 +413,9 @@ async fn connect_inner(
             });
         }
     }
-    if opts.pin.is_none() && !opts.probe && !trust.is_trusted(&receiver_fp, PeerRole::Receiver) {
+    trust.refresh();
+    let trusted = trust.is_trusted(&receiver_fp);
+    if opts.pin.is_none() && !opts.probe && !trusted {
         conn.close(CLOSE_NORMAL.into(), b"pin required");
         return Err(NetError::PinRequired {
             fingerprint: receiver_fp,
@@ -442,13 +459,13 @@ async fn connect_inner(
         Control::Reject { reason } => return Err(NetError::Rejected(reason)),
         m => return Err(unexpected(&m)),
     };
-    trust.upsert(TrustedPeer {
-        fingerprint: receiver_fp,
-        role: PeerRole::Receiver,
-        name: name.clone(),
-        last_addr: Some(addr),
-    });
-    trust.save()?;
+    if trusted || newly_paired {
+        trust.pin(TrustedPeer {
+            fingerprint: receiver_fp,
+            name: name.clone(),
+            last_addr: Some(addr),
+        })?;
+    }
     let peer = PeerInfo {
         name,
         fingerprint: receiver_fp,
@@ -635,9 +652,9 @@ impl Listener {
             .map(|w| w.pin.clone())
     }
 
-    /// Whether any sender is paired with this receiver.
-    pub fn has_paired_senders(&self) -> bool {
-        self.shared.lock().unwrap().trust.has_role(PeerRole::Sender)
+    /// Whether any device is paired with this one.
+    pub fn has_paired_devices(&self) -> bool {
+        !self.shared.lock().unwrap().trust.peers().is_empty()
     }
 }
 
@@ -659,8 +676,9 @@ impl Drop for Listener {
 /// How long dropping a [`Listener`] waits for its connections to drain.
 const LISTENER_DRAIN: Duration = Duration::from_secs(1);
 
-/// Starts a receiver endpoint. Paired senders are checked against `trust`;
-/// newly paired ones are added to it and saved.
+/// Starts a receiver endpoint. Senders are checked against `trust` (read
+/// again for each, so devices paired or forgotten meanwhile count); newly
+/// paired ones are added to it and saved.
 pub fn listen(
     identity: &Identity,
     trust: TrustStore,
@@ -964,13 +982,11 @@ async fn accept_inner(
             write_msg(&mut send, &Control::PairConfirm { mac: key.confirm() }).await?;
             {
                 let mut s = shared.lock().unwrap();
-                s.trust.upsert(TrustedPeer {
+                s.trust.pin(TrustedPeer {
                     fingerprint: sender_fp,
-                    role: PeerRole::Sender,
                     name: name.clone(),
                     last_addr: None,
-                });
-                s.trust.save()?;
+                })?;
                 s.pairing = None;
                 s.invite = None;
             }
@@ -983,8 +999,9 @@ async fn accept_inner(
         None => {
             let (trusted, invited) = {
                 let mut s = shared.lock().unwrap();
+                s.trust.refresh();
                 (
-                    s.trust.is_trusted(&sender_fp, PeerRole::Sender),
+                    s.trust.is_trusted(&sender_fp),
                     s.invite_pin(&sender_fp).is_some(),
                 )
             };

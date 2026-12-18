@@ -10,12 +10,13 @@ Done:
   screen off: partial wake lock, `WifiLock` (`FULL_LOW_LATENCY` on Android
   10+, `FULL_HIGH_PERF` before), `MulticastLock` so mDNS works
 - AAudio low-latency output (`echosync-audio/src/aaudio.rs`)
-- Compose UI: status, pairing PIN, live stats, paired senders (forget)
-- QR pairing: "Scan a sender's code" scans the code `echosync send` shows
-  when no paired receiver is around (CameraX + ZXing, no Play services).
-  The sender asks to confirm which receiver scanned it. Opening an
-  `echosync://pair?…` link from another app (the system camera) asks for
-  confirmation first.
+- Compose UI: status, live stats, paired devices (forget)
+- Pairing: "Pair a device" always opens the scanner (CameraX + ZXing, no
+  Play services), for the code the desktop app's "Pair a device" or
+  `echosync pair` / `send` shows. The PC asks to confirm who scanned it.
+  Opening an `echosync://pair?…` link from another app (the system camera)
+  asks for confirmation first. "Use a PIN instead" opens pairing by PIN;
+  the phone no longer opens it by itself.
 
 Still to do:
 - `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones

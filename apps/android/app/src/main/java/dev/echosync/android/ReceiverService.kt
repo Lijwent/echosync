@@ -22,7 +22,7 @@ import dev.echosync.ffi.Receiver
 import dev.echosync.ffi.ReceiverConfig
 import dev.echosync.ffi.ReceiverEvent
 import dev.echosync.ffi.ReceiverListener
-import dev.echosync.ffi.pairedSenders
+import dev.echosync.ffi.pairedDevices
 
 /**
  * Runs the Rust receiver as a foreground service, so it keeps playing with the
@@ -63,7 +63,7 @@ class ReceiverService : Service(), ReceiverListener {
         )
         acquireLocks()
         ReceiverState.update {
-            UiState(running = true, paired = pairedSenders(filesDir.absolutePath))
+            UiState(running = true, paired = pairedDevices(filesDir.absolutePath))
         }
         receiver = Receiver.start(
             ReceiverConfig(
@@ -79,7 +79,7 @@ class ReceiverService : Service(), ReceiverListener {
         )
     }
 
-    /** A sender's pairing code was scanned (or opened as a link and confirmed). */
+    /** A device's pairing code was scanned (or opened as a link and confirmed). */
     private fun acceptInvite(link: String) {
         val name = receiver?.acceptInvite(link)
         ReceiverState.update {
@@ -119,7 +119,7 @@ class ReceiverService : Service(), ReceiverListener {
             is ReceiverEvent.Paired -> ReceiverState.update {
                 it.copy(
                     pin = null, link = null, message = "Paired with ${event.name}",
-                    paired = pairedSenders(filesDir.absolutePath),
+                    paired = pairedDevices(filesDir.absolutePath),
                 )
             }
             is ReceiverEvent.ScanAnnounced -> ReceiverState.update {

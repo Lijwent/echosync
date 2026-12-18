@@ -7,12 +7,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod pairing;
 mod receiving;
 mod sending;
 mod state;
 mod tray;
 
-use echosync_net::{Browser, PeerRole};
+use echosync_net::Browser;
 use serde_json::Value;
 use state::{App, Found, UiInput};
 use std::time::Duration;
@@ -103,11 +104,9 @@ fn discover(app: AppHandle) {
             .into_iter()
             .filter(|d| d.fingerprint != Some(own))
             .map(|d| Found {
-                paired: d.fingerprint.is_some_and(|fp| {
-                    trust
-                        .as_ref()
-                        .is_some_and(|t| t.is_trusted(&fp, PeerRole::Receiver))
-                }),
+                paired: d
+                    .fingerprint
+                    .is_some_and(|fp| trust.as_ref().is_some_and(|t| t.is_trusted(&fp))),
                 name: d.name,
                 fingerprint: d.fingerprint,
             })
@@ -145,6 +144,11 @@ fn set_receiver(app: AppHandle, name: Option<String>) {
 }
 
 #[tauri::command]
+fn send_to(app: AppHandle, name: String) {
+    sending::send_to(&app, name);
+}
+
+#[tauri::command]
 fn set_mode(app: AppHandle, mode: String) {
     choose_mode(&app, &mode);
 }
@@ -161,7 +165,7 @@ fn confirm_pairing(app: AppHandle, yes: bool) {
 
 #[tauri::command]
 fn start_receiving(app: AppHandle) {
-    receiving::start(&app);
+    receiving::switch_on(&app);
 }
 
 #[tauri::command]
@@ -213,8 +217,22 @@ fn set_playback_device(app: AppHandle, id: Option<String>) {
 }
 
 #[tauri::command]
-fn open_pairing(app: AppHandle) {
-    receiving::open_pairing(&app);
+fn start_pairing(app: AppHandle) {
+    pairing::start(&app);
+}
+
+/// Closes the pairing panel: this pairing, or the sender showing its code.
+#[tauri::command]
+fn stop_pairing(app: AppHandle) {
+    pairing::stop(&app);
+    let sender_pairs = {
+        let state = app.state::<App>();
+        let inner = state.lock();
+        inner.sender.as_ref().is_some_and(|s| s.pairing)
+    };
+    if sender_pairs {
+        sending::stop(&app);
+    }
 }
 
 #[tauri::command]
@@ -222,16 +240,15 @@ fn accept_invite(app: AppHandle, link: String) -> Result<String, String> {
     receiving::accept_invite(&app, &link)
 }
 
-/// Forgets a paired device (by its full fingerprint). A receiver already
-/// running keeps it until restarted.
+/// Forgets a paired device (by its full fingerprint): it may not connect to
+/// this PC any more. A stream already running goes on.
 #[tauri::command]
 fn forget(app: AppHandle, fingerprint: String) -> Result<(), String> {
     let state = app.state::<App>();
     let mut trust = state.trust()?;
-    if trust.remove_matching(&fingerprint) == 0 {
+    if trust.forget(&fingerprint).map_err(|e| e.to_string())? == 0 {
         return Err("no such device".into());
     }
-    trust.save().map_err(|e| e.to_string())?;
     sending::changed(&app);
     Ok(())
 }
@@ -273,6 +290,8 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();
+                // Nobody sees the code any more.
+                pairing::stop(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -280,6 +299,7 @@ fn main() {
             start_sending,
             stop_sending,
             set_receiver,
+            send_to,
             set_mode,
             enter_pin,
             confirm_pairing,
@@ -290,7 +310,8 @@ fn main() {
             list_apps,
             set_capture,
             set_playback_device,
-            open_pairing,
+            start_pairing,
+            stop_pairing,
             accept_invite,
             forget,
         ])

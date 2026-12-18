@@ -18,7 +18,9 @@ pub use source::FileSource;
 use connect::{resolve_target, Connector, Resolved};
 use echosync_audio::{open_system_capture, CaptureConfig, CaptureStats, CapturedStream};
 use echosync_core::{new_codec, AudioSource, EncoderSettings, RateAdapter, SineSource};
-use echosync_net::{DatagramError, Fingerprint, Identity, LinkStats, NetError, TrustStore};
+use echosync_net::{
+    DatagramError, Fingerprint, Identity, LinkStats, NetError, PeerInfo, TrustStore,
+};
 use echosync_proto::{AudioHeader, Codec, Control, ReceiverReport, RejectReason, StreamConfig};
 use source::Ticker;
 use std::net::SocketAddr;
@@ -203,6 +205,8 @@ impl Controls {
 /// Why a pairing code is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeReason {
+    /// The user wants to pair a device ([`pair`]).
+    Pairing,
     /// No paired receiver around: any receiver may scan it (a PIN typed
     /// in pairs with the only unpaired one around).
     NoPairedReceiver,
@@ -408,6 +412,34 @@ enum Input {
     Timed(Box<dyn AudioSource>, Ticker),
 }
 
+/// Pairs with another device without streaming: shows our code until a
+/// device scans it (or a PIN that a receiver shows is typed in), then
+/// returns the device paired with. `None` if stopped. Pairing is mutual:
+/// either device may then send to the other.
+pub fn pair(
+    name: &str,
+    identity: &Identity,
+    trust: &mut TrustStore,
+    controls: &Controls,
+    host: &mut dyn Host,
+) -> Result<Option<PeerInfo>> {
+    let mut c = Connector {
+        id: identity,
+        trust,
+        host,
+        controls,
+        name: name.to_string(),
+        // No audio: the smallest there is.
+        send_buffer: echosync_net::audio_send_buffer(0, Duration::from_millis(10)),
+        wait_scan: true,
+    };
+    match c.pair_by_code(CodeReason::Pairing) {
+        Ok((_, session)) => Ok(Some(session.peer().clone())),
+        Err(e) if is_stopped(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Runs the sender until [`Controls::stop`], the end of
 /// [`SenderOptions::duration`] (or of a file), or an error.
 ///
@@ -461,7 +493,7 @@ pub fn run(
             });
             c.connect_to(&target, opts.pin.clone()).map(|s| (target, s))
         }
-        Ok(Resolved::ByCode) => c.pair_by_code(),
+        Ok(Resolved::ByCode) => c.pair_by_code(CodeReason::NoPairedReceiver),
         Err(e) => Err(e),
     };
     let (mut target, mut session) = match connected {

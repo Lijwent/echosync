@@ -1,6 +1,6 @@
 package dev.echosync.android
 
-import dev.echosync.ffi.PairedSender
+import dev.echosync.ffi.PairedDevice
 import dev.echosync.ffi.ReceiverStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +25,7 @@ data class UiState(
     val discoverable: Boolean = true,
     /** Last error or notable event. */
     val message: String? = null,
-    val paired: List<PairedSender> = emptyList(),
+    val paired: List<PairedDevice> = emptyList(),
 )
 
 object ReceiverState {

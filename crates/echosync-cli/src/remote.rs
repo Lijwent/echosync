@@ -4,8 +4,7 @@
 
 use crate::{flag, opt, Result};
 use echosync_net::{
-    browse, config_dir, default_device_name, Fingerprint, Identity, PeerRole, TrustStore,
-    TRUST_FILE,
+    browse, config_dir, default_device_name, Fingerprint, Identity, TrustStore, TRUST_FILE,
 };
 use echosync_sender::{is_paired, CodeReason, Event, Host, Typed};
 use std::io::Write;
@@ -43,17 +42,18 @@ fn print_qr(link: &str) {
     }
 }
 
-/// Prints the PIN, the link and its QR code.
+/// Prints the PIN and the link, for a sender on another computer. No QR
+/// code: only phones scan, and they scan the code of [`pair`] or `send`.
 pub fn show_pairing(pin: &str, link: Option<&str>, fp: &Fingerprint) {
     println!();
-    println!("  Pairing open. On the sender, run `echosync send` and enter this PIN:");
+    println!("  Pairing open. On the other computer, run `echosync send` and enter this PIN:");
     println!();
     println!("        {} {}", &pin[..3], &pin[3..]);
     println!();
     if let Some(link) = link {
-        print_qr(link);
         println!("  or: echosync send '{link}'");
     }
+    println!("  To pair a phone, run `echosync pair` and scan its code with the phone.");
     println!("  This device: {}", fp.short());
     println!();
 }
@@ -91,8 +91,8 @@ impl Terminal {
     fn show_code(link: &str, lifetime: Duration) {
         println!();
         print_qr(link);
-        println!("  Scan this with the EchoSync app on the receiver (\"Scan a sender's code\"),");
-        println!("  or on a PC receiver: echosync receive --invite '{link}'");
+        println!("  Scan this with the EchoSync app on the phone (\"Pair a device\"),");
+        println!("  or on another computer: echosync receive --invite '{link}'");
         println!(
             "  The code changes every {} minutes.",
             lifetime.as_secs() / 60
@@ -127,10 +127,12 @@ impl Host for Terminal {
                 lifetime,
                 reason,
             } => match reason {
-                CodeReason::NoPairedReceiver => {
-                    println!(
-                        "No paired receiver here yet: pair one by scanning this device's code."
-                    );
+                CodeReason::NoPairedReceiver | CodeReason::Pairing => {
+                    if reason == CodeReason::NoPairedReceiver {
+                        println!(
+                            "No paired receiver here yet: pair one by scanning this device's code."
+                        );
+                    }
                     Self::show_code(&link, lifetime);
                     if self.interactive {
                         println!("  Or type the PIN a receiver shows. Waiting...");
@@ -232,7 +234,7 @@ impl Host for Terminal {
             fingerprint.short()
         );
         if !self.interactive {
-            println!("{question} yes (--qr)");
+            println!("{question} yes (no terminal)");
             return true;
         }
         print!("{question} [Y/n] ");
@@ -298,6 +300,28 @@ fn print_stats(s: &echosync_sender::Stats) {
     );
 }
 
+/// `echosync pair`: shows this device's code for a phone to scan, and pairs
+/// without sending anything.
+pub fn pair(args: &[String]) -> Result<()> {
+    let (identity, mut trust) = load_identity()?;
+    let mut terminal = Terminal {
+        interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        source: String::new(),
+    };
+    let controls = echosync_sender::Controls::new();
+    let name = device_name(args)?;
+    if let Some(p) = echosync_sender::pair(&name, &identity, &mut trust, &controls, &mut terminal)
+        .map_err(|e| e as Box<dyn std::error::Error>)?
+    {
+        println!(
+            "paired with {} ({}); either device can now send to the other",
+            p.name,
+            p.fingerprint.short()
+        );
+    }
+    Ok(())
+}
+
 /// `echosync discover`: lists receivers on the network.
 pub fn discover(args: &[String]) -> Result<()> {
     let seconds: f32 = opt(args, "--seconds", 3.0)?;
@@ -330,8 +354,7 @@ pub fn devices(args: &[String]) -> Result<()> {
     let (id, mut trust) = load_identity()?;
     let forget: String = opt(args, "--forget", String::new())?;
     if !forget.is_empty() {
-        let n = trust.remove_matching(&forget);
-        trust.save()?;
+        let n = trust.forget(&forget)?;
         println!("forgot {n} device(s) matching {forget:?}");
     }
     println!(
@@ -348,11 +371,7 @@ pub fn devices(args: &[String]) -> Result<()> {
     }
     for p in trust.peers() {
         println!(
-            "  {:<8} {:<24} {}  {}",
-            match p.role {
-                PeerRole::Receiver => "receiver",
-                PeerRole::Sender => "sender",
-            },
+            "  {:<24} {}  {}",
             p.name,
             p.fingerprint.short(),
             p.last_addr.map_or(String::new(), |a| a.to_string())

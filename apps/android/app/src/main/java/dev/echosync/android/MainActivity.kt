@@ -26,7 +26,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,8 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.echosync.ffi.forgetSender
-import dev.echosync.ffi.pairedSenders
+import dev.echosync.ffi.forgetDevice
+import dev.echosync.ffi.pairedDevices
 
 class MainActivity : ComponentActivity() {
     /** A pairing link opened from another app, waiting for the user's OK. */
@@ -62,7 +61,7 @@ class MainActivity : ComponentActivity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
+        ReceiverState.update { it.copy(paired = pairedDevices(filesDir.absolutePath)) }
         handleIntent(intent)
         setContent {
             val ctx = LocalContext.current
@@ -104,8 +103,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onForget = { fp ->
-                                forgetSender(filesDir.absolutePath, fp)
-                                ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
+                                forgetDevice(filesDir.absolutePath, fp)
+                                ReceiverState.update { it.copy(paired = pairedDevices(filesDir.absolutePath)) }
                             },
                         )
                     }
@@ -135,7 +134,7 @@ class MainActivity : ComponentActivity() {
         handleTestIntent(intent)
     }
 
-    /** Lets the sender in the scanned code pair, starting the receiver if needed. */
+    /** Pairs with the device in the scanned code, starting the receiver if needed. */
     private fun acceptInvite(link: String) {
         val i = Intent(this, ReceiverService::class.java)
             .setAction(ReceiverService.ACTION_INVITE)
@@ -213,12 +212,19 @@ private fun Screen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (ui.running) {
                         Button(onClick = onStop) { Text("Stop") }
-                        if (ui.pin == null) OutlinedButton(onClick = onPair) { Text("Pair a new sender") }
                     } else {
                         Button(onClick = onStart) { Text("Start receiving") }
                     }
                 }
-                OutlinedButton(onClick = onScan) { Text("Scan a sender's code") }
+            }
+        }
+
+        // Pairing with a phone is always the phone scanning. The PIN is for
+        // when the camera cannot be used.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onScan) { Text("Pair a device") }
+            if (ui.running && ui.pin == null) {
+                TextButton(onClick = onPair) { Text("Use a PIN instead") }
             }
         }
 
@@ -227,7 +233,7 @@ private fun Screen(
         ui.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
         if (ui.paired.isNotEmpty()) {
-            Text("Paired senders", style = MaterialTheme.typography.titleMedium)
+            Text("Paired devices", style = MaterialTheme.typography.titleMedium)
             ui.paired.forEach { p ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -246,8 +252,8 @@ private fun Screen(
 private fun PairingCard(pin: String, link: String?) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Pair a sender", style = MaterialTheme.typography.titleMedium)
-            Text("On the PC, run echosync send and enter this PIN, or scan the code it shows:")
+            Text("Pair with a PIN", style = MaterialTheme.typography.titleMedium)
+            Text("On the PC, choose \"Pair a device\", then \"With another computer\", and type this PIN:")
             Text(
                 "${pin.take(3)} ${pin.drop(3)}",
                 fontSize = 44.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
@@ -288,7 +294,7 @@ private fun Stat(label: String, value: String) {
 @Composable
 private fun ConfirmInvite(link: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val uri = Uri.parse(link)
-    val name = uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: "a sender"
+    val name = uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: "this device"
     // Same short form as `echosync devices`: the first 16 hex digits in fours.
     val id = uri.getQueryParameter("fp").orEmpty().take(16).chunked(4).joinToString("-")
     AlertDialog(

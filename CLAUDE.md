@@ -38,7 +38,7 @@ too; add new ones the same way.
 | `crates/echosync-receiver` | The receive loop as a library (CLI and Android app) |
 | `crates/echosync-sender` | The send loop as a library (CLI and desktop app): finding/pairing a receiver, capture, encoding, rate adaptation, reconnection |
 | `crates/echosync-ffi` | UniFFI bindings for the Android app; the phone's buffer limits |
-| `crates/echosync-cli` | `echosync send / receive / discover / devices / capture / compare / testsignal` |
+| `crates/echosync-cli` | `echosync send / receive / pair / discover / devices / capture / compare / testsignal` |
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |
 | `apps/desktop` | M5: Tauri 2 tray app (`echosync-desktop`), its own Cargo workspace; see its README |
 | `infra/windows-vm` | The Windows VM's setup as code (WinGet configuration + `setup.ps1`) |

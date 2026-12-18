@@ -7,9 +7,9 @@
 //! setup errors, arrive as the final [`ReceiverEvent::Stopped`].
 
 use echosync_audio::{open_system_playback, open_tapped_null_playback, PlaybackConfig};
-use echosync_net::{Identity, PeerRole, TrustStore, TRUST_FILE};
+use echosync_net::{Identity, TrustStore, TRUST_FILE};
 use echosync_proto::StreamConfig;
-use echosync_receiver::{BufferLimits, Controls, Event, ReceiverOptions, Status};
+use echosync_receiver::{BufferLimits, Controls, Event, PairAtStart, ReceiverOptions, Status};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,8 @@ pub struct ReceiverConfig {
     pub port: u16,
     /// Advertise with mDNS (needs a Wi‑Fi multicast lock on Android).
     pub mdns: bool,
-    /// Open pairing at start even if senders are already paired.
+    /// Open pairing by PIN at start. Normally off: the phone pairs by
+    /// scanning a code ([`Receiver::accept_invite`]).
     pub pair: bool,
     /// Fix the jitter buffer instead of following measured jitter.
     pub fixed_buffer_ms: Option<u32>,
@@ -223,16 +224,16 @@ impl Drop for Receiver {
     }
 }
 
-/// A sender this device has paired with.
+/// A device paired with this one (either may send to the other).
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct PairedSender {
+pub struct PairedDevice {
     pub name: String,
     pub fingerprint: String,
 }
 
-/// Senders paired with this receiver.
+/// The devices paired with this one.
 #[uniffi::export]
-pub fn paired_senders(config_dir: String) -> Vec<PairedSender> {
+pub fn paired_devices(config_dir: String) -> Vec<PairedDevice> {
     let path = PathBuf::from(config_dir).join(TRUST_FILE);
     let Ok(trust) = TrustStore::load(&path) else {
         return Vec::new();
@@ -240,26 +241,21 @@ pub fn paired_senders(config_dir: String) -> Vec<PairedSender> {
     trust
         .peers()
         .iter()
-        .filter(|p| p.role == PeerRole::Sender)
-        .map(|p| PairedSender {
+        .map(|p| PairedDevice {
             name: p.name.clone(),
             fingerprint: p.fingerprint.short(),
         })
         .collect()
 }
 
-/// Forgets paired senders whose name or ID matches `key`; returns how many.
+/// Forgets paired devices whose name or ID matches `key`; returns how many.
 #[uniffi::export]
-pub fn forget_sender(config_dir: String, key: String) -> u32 {
+pub fn forget_device(config_dir: String, key: String) -> u32 {
     let path = PathBuf::from(config_dir).join(TRUST_FILE);
     let Ok(mut trust) = TrustStore::load(&path) else {
         return 0;
     };
-    let n = trust.remove_matching(&key);
-    if n > 0 && trust.save().is_err() {
-        return 0;
-    }
-    n as u32
+    trust.forget(&key).unwrap_or(0) as u32
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -298,7 +294,11 @@ fn run(
         bind: SocketAddr::from(([0, 0, 0, 0], config.port)),
         name: config.name.clone(),
         mdns: config.mdns,
-        pair: config.pair,
+        pair: if config.pair {
+            PairAtStart::Always
+        } else {
+            PairAtStart::Never
+        },
         fixed_buffer: config
             .fixed_buffer_ms
             .map(|ms| Duration::from_millis(ms as u64)),

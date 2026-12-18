@@ -374,7 +374,7 @@ Rules:
 ## 7. Security model
 
 - Each device creates an Ed25519 key and a self-signed certificate on first launch.
-- **Pairing:** the receiver shows a 6-digit PIN or a QR code (fingerprint + IP + port). The sender proves it knows the code through a PAKE (SPAKE2), and both sides then pin each other's certificate fingerprint.
+- **Pairing:** with a phone, the phone always scans a QR code the PC shows. Between two computers, the receiving one shows a 6-digit PIN to type on the other. Both prove they know the code's PIN through a PAKE (SPAKE2), then pin each other's certificate fingerprint. Pairing is mutual: either device may then send to the other.
 - Unpaired devices may be listed by discovery, but they cannot open a stream.
 - By default the receiver only accepts LAN-local source addresses.
 
@@ -424,14 +424,28 @@ Rules:
   `2ec5-619c-9177-30b7`. Both sides present certificates (mutual TLS). The
   verifiers check only the handshake signature; trust is decided afterwards,
   by fingerprint.
-- **Trust store:** `paired.txt`, one line per peer: fingerprint, role (sender
-  or receiver), last address, name. A sender reconnects to a pinned receiver
-  without a PIN; a receiver accepts pinned senders only. `echosync devices
-  --forget` unpairs.
+- **Trust store:** `paired.txt`, one line per paired device: fingerprint,
+  last address, name. A sender reconnects to a paired receiver without a
+  PIN; a receiver accepts paired devices only. `echosync devices --forget`
+  unpairs.
+  - **No direction** (since M5): the file used to say whether a peer was a
+    sender or a receiver, so reversing the sound meant pairing again. Old
+    files load, and their devices become paired both ways. An older build
+    cannot read a file written by this one.
+  - **Automatic choice:** with no receiver chosen, a sender prefers paired
+    devices it has sent to before (they have an address), then any other
+    paired one that is receiving.
+  - **Several users of the file:** in the desktop app, a sender, a receiver
+    and a pairing each hold a store. Each reads the file again before
+    checking or changing it. Before, the last one to save undid the others'
+    changes, and a forgotten sender was accepted until the receiver
+    restarted.
 - **Pairing:**
-  - The receiver opens a pairing window when no sender is paired yet, or with
-    `--pair`. It shows a 6-digit PIN, a QR code, and the same data as a link,
-    `echosync://IP:PORT?fp=<fingerprint>&pin=<PIN>`, for M4's phone app.
+  - `echosync receive` opens a pairing window when no device is paired yet, or
+    with `--pair`. It shows a 6-digit PIN and a link with the same data,
+    `echosync://IP:PORT?fp=<fingerprint>&pin=<PIN>`, for another computer.
+    There is no QR code of it: the phone app cannot read that link. The apps
+    open this window only when asked.
   - The sender runs SPAKE2 (Ed25519 group) on the PIN.
   - Both then exchange HMAC-SHA256 confirmations over `label ‖
     sender_fp ‖ receiver_fp`, keyed with the SPAKE2 key.
@@ -450,6 +464,12 @@ Rules:
       (`pair_by_code`). Without a terminal, `send --qr` does the same and
       waits up to 10 minutes. `send NAME` to an unpaired receiver shows it
       next to the PIN prompt.
+    - **Without sending (M5):** "Pair a device" in the desktop app (and
+      `echosync pair`) shows the same code at any time
+      (`echosync_sender::pair`). The PC connects, pairs and leaves without
+      a word. A receiver therefore takes a connection as its new sender only
+      once something arrives on it (`Session::active`): pairing, or a check
+      for a scan, does not interrupt what is playing.
     - **Refresh:** the PIN changes every 5 minutes, so a photo of the code
       soon stops working. The previous PIN still pairs for one more period,
       in case the code was scanned just before it changed.
@@ -717,6 +737,22 @@ away. In order:
      does: once the EchoSync sink appears, every stream moves to it. Real
      outputs do not do that. Not pinned to vCPU 3, 1.3 s of 4 s were
      silence-filled (the VM's late wake-ups; the sink runs on a timer).
+   **Pairing made simpler** (between steps 4 and 5). ✅ "Pair a device" in
+   the desktop app always shows a code for the phone to scan; "Pair a
+   device" in the phone app always scans. Before, "Pair a new sender" on
+   the PC showed a QR code the phone app could not read. Pairing has no
+   direction any more (§7), so the sound can be reversed without pairing
+   again. "Send" next to a paired device sends to it, and a PC that gets
+   sound from the device it was sending to stops sending. Tested on
+   Windows with the app's window driven by script and the CLI in the
+   phone's place (`receive --invite`, the same code as a scan): paired
+   without a stream starting, PC → "phone", reversed (8 s tone: 0 concealed,
+   0 underruns), and reversed back, on one pairing. A forgotten device that
+   still trusted this PC was not paired again by 7 s of checks. A PIN
+   stopped working when its panel was closed. Limits: the phone app's
+   changes are not compiled or tried on a phone yet; the phone cannot send
+   (v2), only its pairing is ready for it; both PCs must have "Receive" on
+   to be reversed from either side.
 5. **Latency reporting and playback modes.** Video players keep lip sync
    the same way they do with Bluetooth headphones: the audio is the clock.
    The player asks the audio system how late its samples are heard and holds

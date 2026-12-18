@@ -2,7 +2,7 @@
 //! turns its events into messages for the window.
 
 use crate::state::{App, SenderRun, UiInput};
-use crate::{qr_svg, show_window, tray};
+use crate::{pairing, qr_svg, show_window, tray};
 use echosync_audio::CaptureConfig;
 use echosync_net::Fingerprint;
 use echosync_sender::{CodeReason, Controls, Event, Host, SendError, SenderOptions, Source, Typed};
@@ -37,6 +37,7 @@ pub fn start(app: &AppHandle) {
         controls: controls.clone(),
         input: tx,
         connected: None,
+        pairing: false,
     });
     drop(inner);
 
@@ -45,12 +46,7 @@ pub fn start(app: &AppHandle) {
         .name("sender".into())
         .spawn(move || {
             let state = app2.state::<App>();
-            let mut host = Gui {
-                app: app2.clone(),
-                id,
-                input: rx,
-                controls: controls.clone(),
-            };
+            let mut host = Gui::new(app2.clone(), "sender", id, rx, controls.clone());
             let result = state.trust().and_then(|mut trust| {
                 echosync_sender::run(opts, &state.identity, &mut trust, &controls, &mut host)
                     .map_err(describe)
@@ -88,9 +84,20 @@ pub fn restart(app: &AppHandle) {
     }
 }
 
-/// Passes a PIN or a confirmation to the running sender.
+/// Sends to this device (its "Send" button). If it is the one playing here,
+/// it stops once we connect: the direction is reversed.
+pub fn send_to(app: &AppHandle, name: String) {
+    crate::choose_receiver(app, Some(name));
+    start(app);
+}
+
+/// Passes a PIN or a confirmation to whichever shows the pairing panel.
 pub fn input(app: &AppHandle, input: UiInput) {
-    if let Some(s) = &app.state::<App>().lock().sender {
+    let state = app.state::<App>();
+    let inner = state.lock();
+    if let Some(p) = &inner.pairing {
+        let _ = p.input.send(input);
+    } else if let Some(s) = &inner.sender {
         let _ = s.input.send(input);
     }
 }
@@ -105,7 +112,7 @@ pub fn changed(app: &AppHandle) {
 fn describe(e: echosync_sender::Error) -> String {
     match e.downcast_ref::<SendError>() {
         Some(SendError::NoReceiver) => {
-            "No receiver found on the network. Start EchoSync on the other device.".into()
+            "No receiver found on the network. Start receiving on the other device.".into()
         }
         Some(SendError::SeveralReceivers(_)) => {
             "Several receivers found: pick one under \"Send to\".".into()
@@ -114,24 +121,43 @@ fn describe(e: echosync_sender::Error) -> String {
     }
 }
 
-/// The sender's [`Host`]: the window.
-struct Gui {
+/// The [`Host`] of a sender or a pairing: the window.
+pub struct Gui {
     app: AppHandle,
+    /// The window's event channel: "sender" or "pairing".
+    channel: &'static str,
     id: u64,
     input: mpsc::Receiver<UiInput>,
     controls: Arc<Controls>,
 }
 
 impl Gui {
-    fn emit(&self, v: Value) {
-        let _ = self.app.emit("sender", v);
+    pub fn new(
+        app: AppHandle,
+        channel: &'static str,
+        id: u64,
+        input: mpsc::Receiver<UiInput>,
+        controls: Arc<Controls>,
+    ) -> Self {
+        Self {
+            app,
+            channel,
+            id,
+            input,
+            controls,
+        }
     }
 
-    fn set_connected(&self, name: Option<String>) {
+    fn emit(&self, v: Value) {
+        let _ = self.app.emit(self.channel, v);
+    }
+
+    /// Changes this sender's entry (a pairing has none).
+    fn update(&self, change: impl FnOnce(&mut SenderRun)) {
         let state = self.app.state::<App>();
         let mut inner = state.lock();
         if let Some(s) = inner.sender.as_mut().filter(|s| s.id == self.id) {
-            s.connected = name;
+            change(s);
         }
         drop(inner);
         changed(&self.app);
@@ -142,9 +168,21 @@ impl Host for Gui {
     fn event(&mut self, event: Event) {
         match &event {
             // Something to scan or type: bring the window up.
-            Event::PairingCode { .. } | Event::NotPaired { .. } => show_window(&self.app),
-            Event::Connected { name, .. } => self.set_connected(Some(name.clone())),
-            Event::ConnectionLost(_) => self.set_connected(None),
+            Event::PairingCode { .. } | Event::NotPaired { .. } => {
+                if self.channel == "sender" {
+                    // One panel: this sender's code takes it over.
+                    pairing::stop(&self.app);
+                    self.update(|s| s.pairing = true);
+                }
+                show_window(&self.app)
+            }
+            Event::Connected {
+                name, fingerprint, ..
+            } => self.update(|s| {
+                s.connected = Some((name.clone(), *fingerprint));
+                s.pairing = false;
+            }),
+            Event::ConnectionLost(_) => self.update(|s| s.connected = None),
             _ => {}
         }
         self.emit(sender_event(event));
@@ -195,7 +233,11 @@ fn sender_event(event: Event) -> Value {
             "connecting",
             format!(
                 "{} {target}…",
-                if reconnect { "Reconnecting to" } else { "Connecting to" }
+                if reconnect {
+                    "Reconnecting to"
+                } else {
+                    "Connecting to"
+                }
             ),
         ),
         Event::ReconnectFailed(e) => log("info", e),
@@ -214,14 +256,19 @@ fn sender_event(event: Event) -> Value {
             "qr": qr_svg(&link),
             "link": link,
             "minutes": lifetime.as_secs() / 60,
+            "renewed": reason == CodeReason::Renewed,
             "receiver": match &reason {
                 CodeReason::ForReceiver(r) => Some(r.clone()),
                 _ => None,
             },
             "text": match reason {
-                CodeReason::NoPairedReceiver => "No paired receiver here yet: scan this PC's code \
-                    with the EchoSync app, or type the PIN a receiver shows.".to_string(),
-                CodeReason::ForReceiver(r) => format!("Scan this code on {r}, or type the PIN it shows."),
+                CodeReason::Pairing => "On the phone, open EchoSync, tap \"Pair a device\" and \
+                    scan this code.".to_string(),
+                CodeReason::NoPairedReceiver => "No paired device to send to yet. On the phone, \
+                    open EchoSync, tap \"Pair a device\" and scan this code.".to_string(),
+                CodeReason::ForReceiver(r) => format!("{r} is not paired yet. If it is a phone, \
+                    tap \"Pair a device\" there and scan this code. If it is a computer, type \
+                    the PIN it shows."),
                 CodeReason::Renewed => "New code (the previous one still works for a few minutes).".into(),
             },
         }),
@@ -229,24 +276,24 @@ fn sender_event(event: Event) -> Value {
             "info",
             format!("Receivers cannot report a scan directly ({e}); they are checked instead."),
         ),
-        Event::PinPrompt { receiver } => json!({
-            "kind": "pin-prompt",
-            "receiver": receiver,
-            "text": format!("Enter the PIN shown on {receiver}, or scan the code."),
-        }),
+        Event::PinPrompt { receiver } => json!({ "kind": "pin-prompt", "receiver": receiver }),
         Event::BadPin => log("pin-rejected", "A PIN has 6 digits.".into()),
         Event::PinNeedsOneReceiver { found } => log(
             "pin-rejected",
-            format!(
-                "{} unpaired receivers found: scan the code, or pick the receiver under \"Send to\".",
-                if found == 0 { "No" } else { "Several" }
-            ),
+            if found == 0 {
+                "No unpaired computer is receiving on this network."
+            } else {
+                "Several unpaired devices are receiving: pick one under \"Send to\" and start \
+                 sending, then type its PIN."
+            }
+            .to_string(),
         ),
         Event::Scanned { name } => log("info", format!("{name} scanned the code; pairing…")),
         Event::FoundPaired { name } => log("info", format!("Found {name}, paired before.")),
-        Event::PairingFailed { name, error } => {
-            log("pin-rejected", format!("Pairing with {name} failed: {error}"))
-        }
+        Event::PairingFailed { name, error } => log(
+            "pin-rejected",
+            format!("Pairing with {name} failed: {error}"),
+        ),
         Event::Connected {
             name,
             addr,

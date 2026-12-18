@@ -24,7 +24,7 @@ pub use session::{
     ListenOptions, Listener, ListenerEvent, PeerInfo, ScanListener, ScanNotice, Session,
     INVITE_ATTEMPTS, INVITE_LIFETIME, MAX_PIN_FAILURES, SEND_QUEUE_TARGET,
 };
-pub use trust::{PeerRole, TrustStore, TrustedPeer};
+pub use trust::{TrustStore, TrustedPeer};
 
 use echosync_proto::RejectReason;
 use std::fmt;

@@ -132,9 +132,10 @@ button.primary.stop { background: var(--card); color: var(--text); border-color:
 .qr svg { width: 220px; height: 220px; border-radius: 8px; background: #fff; }
 .pin { font-size: 30px; font-weight: 700; letter-spacing: 4px; text-align: center; }
 .hint { color: var(--warn); margin: 8px 0 0; }
-code { font-size: 11px; word-break: break-all; user-select: all; }
 
-.receive-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+#pairing details { margin-top: 12px; }
+#pairing details > :not(summary) { margin: 10px 0 0; }
+#own-pin p { margin: 0; }
 
 .check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--muted); }
 

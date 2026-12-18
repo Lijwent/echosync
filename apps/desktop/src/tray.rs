@@ -1,7 +1,7 @@
 //! The tray icon and its menu, rebuilt whenever the state changes.
 
 use crate::state::App;
-use crate::{receiving, sending, show_window};
+use crate::{pairing, receiving, sending, show_window};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
@@ -48,13 +48,13 @@ fn tooltip(app: &AppHandle) -> String {
     let mut parts = Vec::new();
     if let Some(s) = &inner.sender {
         parts.push(match &s.connected {
-            Some(r) => format!("sending to {r}"),
+            Some((r, _)) => format!("sending to {r}"),
             None => "sending (connecting)".to_string(),
         });
     }
     if let Some(r) = &inner.receiver {
         parts.push(match &r.playing {
-            Some(s) => format!("playing from {s}"),
+            Some((s, _)) => format!("playing from {s}"),
             None => "receiving".to_string(),
         });
     }
@@ -147,6 +147,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         receiving,
         None::<&str>,
     )?;
+    let pair = MenuItem::with_id(app, "pair", "Pair a device…", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open EchoSync", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     Menu::with_items(
@@ -158,6 +159,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::separator(app)?,
             &receive,
             &PredefinedMenuItem::separator(app)?,
+            &pair,
             &open,
             &quit,
         ],
@@ -177,9 +179,10 @@ fn on_menu(app: &AppHandle, id: &str) {
             if app.state::<App>().lock().receiver.is_some() {
                 receiving::stop(app);
             } else {
-                receiving::start(app);
+                receiving::switch_on(app);
             }
         }
+        "pair" => pairing::start(app),
         "open" => show_window(app),
         "quit" => crate::quit(app),
         _ => {
