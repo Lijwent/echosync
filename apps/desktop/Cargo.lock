@@ -1011,6 +1011,7 @@ dependencies = [
  "pipewire",
  "rtrb",
  "wasapi",
+ "windows",
 ]
 
 [[package]]

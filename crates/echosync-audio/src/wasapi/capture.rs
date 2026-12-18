@@ -13,7 +13,7 @@
 //! at the device's own pace. [`CapturedStream`]'s silence fill remains as a
 //! fallback if the keep-alive cannot be opened.
 
-use super::{err, open_client, start, OpenClient};
+use super::{app_process, err, open_app_client, open_client, start, OpenClient};
 use crate::backend::AudioError;
 use crate::capture::CaptureConfig;
 use crate::capture_stream::CapturedStream;
@@ -28,12 +28,15 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
     let (mut writer, pending) = CapturedStream::channel(&config);
     let state = writer.shared.clone();
     let guard = start("echosync-wasapi-capture", state, move |stop, ready| {
-        let c = open_client(
-            config.device.as_deref(),
-            Direction::Capture,
-            config.sample_rate,
-            config.channels,
-        )?;
+        let c = match &config.app {
+            Some(app) => open_app_client(app_process(app)?, config.sample_rate, config.channels)?,
+            None => open_client(
+                config.device.as_deref(),
+                Direction::Capture,
+                config.sample_rate,
+                config.channels,
+            )?,
+        };
         let capture = c
             .client
             .get_audiocaptureclient()
@@ -42,15 +45,19 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
         let mut bytes = vec![0u8; c.buffer_frames * channels * 4];
         let mut samples = vec![0f32; c.buffer_frames * channels];
 
-        // Best effort: without it, capture still works, with gaps.
-        let keep_alive = match KeepAlive::open(&config) {
-            Ok(k) => Some(k),
-            Err(e) => {
-                eprintln!(
-                    "warning: no silent keep-alive stream ({e}); expect gaps when audio pauses"
-                );
-                None
-            }
+        // Best effort: without it, capture still works, with gaps. An app
+        // capture has no device of its own to keep running.
+        let keep_alive = match config.app {
+            Some(_) => None,
+            None => match KeepAlive::open(&config) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    eprintln!(
+                        "warning: no silent keep-alive stream ({e}); expect gaps when audio pauses"
+                    );
+                    None
+                }
+            },
         };
 
         c.client.start_stream().map_err(err("start stream"))?;
@@ -62,12 +69,19 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
                     k.top_up()?;
                 }
                 // Drain every packet the engine has queued.
-                while capture
-                    .get_next_packet_size()
-                    .map_err(err("packet size"))?
-                    .unwrap_or(0)
-                    > 0
-                {
+                loop {
+                    let frames = capture
+                        .get_next_packet_size()
+                        .map_err(err("packet size"))?
+                        .unwrap_or(0) as usize;
+                    if frames == 0 {
+                        break;
+                    }
+                    // App capture: packet sizes are only known here.
+                    if frames * channels > samples.len() {
+                        samples.resize(frames * channels, 0.0);
+                        bytes.resize(frames * channels * 4, 0);
+                    }
                     // Silent packets come back zero-filled.
                     let (frames, _info) =
                         capture.read_from_device(&mut bytes).map_err(err("read"))?;

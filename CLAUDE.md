@@ -33,7 +33,7 @@ too; add new ones the same way.
 |---|---|
 | `crates/echosync-proto` | Wire format: audio header, control messages (`CONTROL_VERSION`; bump it when `Control` or `ReceiverReport` change) |
 | `crates/echosync-core` | Codecs, jitter buffer, jitter estimator, drift control, rate adaptation |
-| `crates/echosync-audio` | Capture (WASAPI loopback, PipeWire monitor) and playback (WASAPI, PipeWire, AAudio) |
+| `crates/echosync-audio` | Capture (WASAPI loopback, PipeWire monitor; one app: process loopback, an EchoSync virtual sink) and playback (WASAPI, PipeWire, AAudio); lists outputs and apps |
 | `crates/echosync-net` | QUIC sessions (quinn), identity, PIN pairing (SPAKE2), pairing codes, mDNS |
 | `crates/echosync-receiver` | The receive loop as a library (CLI and Android app) |
 | `crates/echosync-sender` | The send loop as a library (CLI and desktop app): finding/pairing a receiver, capture, encoding, rate adaptation, reconnection |

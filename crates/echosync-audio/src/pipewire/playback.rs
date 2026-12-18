@@ -17,15 +17,15 @@ struct UserData {
 pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError> {
     let (reader, pending) = playback_stream::channel(&config);
     let state = reader.state.clone();
-    let guard = start("echosync-pw-playback", state, move |core| {
+    let guard = start("echosync-pw-playback", state, move |core, _| {
         let props = stream_props(
             "Playback",
             "echosync-playback",
             config.sample_rate,
             config.device.as_deref(),
         );
-        let stream =
-            pw::stream::StreamRc::new(core, "EchoSync playback", props).map_err(err("stream"))?;
+        let stream = pw::stream::StreamRc::new(core.clone(), "EchoSync playback", props)
+            .map_err(err("stream"))?;
 
         let want = (config.sample_rate, config.channels as u32);
         let data = UserData {

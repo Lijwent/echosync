@@ -21,6 +21,8 @@ pub struct Settings {
     /// The output whose sound is sent (an `OutputDevice::id`); `None`: the
     /// default output.
     pub capture_device: Option<String>,
+    /// Send only this app (an `AudioApp::id`) instead of a whole output.
+    pub capture_app: Option<String>,
     /// The output received audio plays on; `None`: the default output.
     pub playback_device: Option<String>,
 }
@@ -32,6 +34,7 @@ impl Default for Settings {
             mode: PlaybackMode::Media.as_str().to_string(),
             receive_on_start: false,
             capture_device: None,
+            capture_app: None,
             playback_device: None,
         }
     }
@@ -224,6 +227,7 @@ mod tests {
             mode: "live".into(),
             receive_on_start: true,
             capture_device: Some("Speakers".into()),
+            capture_app: Some("firefox.exe".into()),
             playback_device: None,
         };
         s.save(&dir).unwrap();

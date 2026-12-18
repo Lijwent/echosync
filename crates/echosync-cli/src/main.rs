@@ -13,14 +13,15 @@
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
 //!                    [--invite echosync://pair?…]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
-//!                 [--source system|tone|file:WAV] [--device NAME]
+//!                 [--source system|tone|file:WAV] [--device NAME] [--app APP]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync outputs
-//!   echosync capture <out.wav> [--seconds 5] [--device NAME]
+//!   echosync apps
+//!   echosync capture <out.wav> [--seconds 5] [--device NAME] [--app APP]
 //!   echosync compare <ref.wav> <out.wav> [--max-glitches N]
 //!   echosync compare --tone 440 <out.wav> [--max-glitches N]
 //!   echosync testsignal <out.wav> [--seconds 10]
@@ -50,6 +51,7 @@ fn main() -> ExitCode {
         Some("discover") => remote::discover(&args[1..]),
         Some("devices") => remote::devices(&args[1..]),
         Some("outputs") => outputs(),
+        Some("apps") => apps(),
         Some("capture") => capture(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
         Some("testsignal") => compare::testsignal(&args[1..]),
@@ -62,14 +64,15 @@ fn main() -> ExitCode {
                  [--output system|none|wav:FILE] [--device NAME] [--seconds N] \
                  [--invite LINK]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
-                 [--source system|tone|file:WAV] [--device NAME] \
+                 [--source system|tone|file:WAV] [--device NAME] [--app APP] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync outputs\n  \
-                 echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
+                 echosync apps\n  \
+                 echosync capture OUT.wav [--seconds N] [--device NAME] [--app APP]\n  \
                  echosync compare REF.wav OUT.wav [--max-glitches N] [--verbose]\n  \
                  echosync compare --tone HZ OUT.wav [--max-glitches N]\n  \
                  echosync testsignal OUT.wav [--seconds N]"
@@ -110,10 +113,12 @@ where
 fn capture_config(args: &[String]) -> Result<CaptureConfig> {
     let cfg = StreamConfig::default();
     let device: String = opt(args, "--device", String::new())?;
+    let app: String = opt(args, "--app", String::new())?;
     Ok(CaptureConfig {
         sample_rate: cfg.sample_rate,
         channels: cfg.channels,
         device: (!device.is_empty()).then_some(device),
+        app: (!app.is_empty()).then_some(app),
         ..CaptureConfig::default()
     })
 }
@@ -473,6 +478,19 @@ fn outputs() -> Result<()> {
         } else {
             println!("  {:<40} --device {}", d.name, d.id);
         }
+    }
+    Ok(())
+}
+
+/// `echosync apps`: the apps playing audio, which `--app` can name to send
+/// only that app.
+fn apps() -> Result<()> {
+    let list = echosync_audio::list_apps()?;
+    if list.is_empty() {
+        println!("no app has an audio stream open");
+    }
+    for a in list {
+        println!("  {:<30} --app {}", a.name, a.id);
     }
     Ok(())
 }

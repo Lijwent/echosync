@@ -21,7 +21,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 | `echosync-receiver` | The receive loop as a library (used by the CLI and the Android app) |
 | `echosync-sender` | The send loop as a library: finding and pairing a receiver, capture, encoding, rate adaptation, reconnection (used by the CLI and the desktop app) |
 | `echosync-ffi` | UniFFI bindings for the Android app (`apps/android`) |
-| `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `outputs` / `capture` / `compare` / `testsignal` |
+| `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `outputs` / `apps` / `capture` / `compare` / `testsignal` |
 
 M1 checklist:
 - [x] WASAPI loopback capture (tested in a Windows 11 VM: YouTube audio heard on the Linux receiver)
@@ -80,6 +80,8 @@ cargo run -p echosync-cli -- send 'echosync://192.168.1.20:47000?fp=…&pin=…'
 cargo run -p echosync-cli -- send                              # no paired receiver: shows a code for the phone to scan
 cargo run -p echosync-cli -- send --qr                         # same without a terminal (accepts the first scan)
 cargo run -p echosync-cli -- outputs                           # the outputs --device takes
+cargo run -p echosync-cli -- apps                              # the apps playing audio, for --app
+cargo run -p echosync-cli -- send --app firefox.exe            # only that app (Linux: --app firefox)
 cargo run -p echosync-cli -- send --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
 cargo run -p echosync-cli -- send --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
 

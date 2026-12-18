@@ -15,6 +15,15 @@ pub struct CaptureConfig {
     /// PipeWire: a node name or serial (`target.object`).
     /// Windows: the device's friendly name, as shown in Sound settings.
     pub device: Option<String>,
+    /// Capture only this app (an [`AudioApp::id`], e.g. `firefox.exe` on
+    /// Windows) instead of everything the output plays. Windows: process
+    /// loopback on the app's process tree; it still plays here too.
+    /// PipeWire: the app's streams are moved to an "EchoSync" virtual sink
+    /// whose monitor is captured; it is then heard only on the receiver.
+    /// `device` is then ignored.
+    ///
+    /// [`AudioApp::id`]: crate::AudioApp::id
+    pub app: Option<String>,
     /// How long `read` waits past the expected arrival time of a frame before
     /// filling it with silence. Covers the gaps when nothing plays: WASAPI
     /// loopback stops delivering data, and a PipeWire sink may suspend.
@@ -30,6 +39,7 @@ impl Default for CaptureConfig {
             sample_rate: 48_000,
             channels: 2,
             device: None,
+            app: None,
             silence_after: Duration::from_millis(50),
             max_buffered: Duration::from_millis(200),
         }

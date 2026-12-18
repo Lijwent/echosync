@@ -680,6 +680,43 @@ away. In order:
    (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, Windows 10 2004+,
    include or exclude a process tree); PipeWire: an "EchoSync" virtual sink
    whose monitor is captured, with chosen apps' streams moved to it.
+   ✅ One app at a time, included (excluding one is not done).
+   `CaptureConfig::app` names it by program, not process id, so the
+   choice survives a restart of the app: `firefox.exe` on Windows, the
+   stream's `application.process.binary` on PipeWire. `list_apps` lists
+   the apps with an output stream open; `echosync apps` prints them,
+   `--app` on `send` and `capture` takes one, and the window's "From" list
+   has an "Only one app" group.
+   - **Windows:** the app's sessions on every output, named after the top
+     of their tree of same-named processes (a browser plays from a child
+     of its main process). Process loopback captures that whole tree. The
+     app keeps playing on this PC. It delivers packets with nothing
+     playing too, so no keep-alive is needed. Checked on the Windows VM
+     with a renamed CLI receiver playing a 440 Hz tone: capturing that app
+     gave peak 0.261 and SNR 51.6 dB with no glitches; capturing
+     `explorer.exe` gave peak 0.000. Sent by the desktop app to a CLI
+     receiver writing a WAV: 9.1 s analysed, SNR 50.0 dB, no glitches. An
+     app that is not running is an error ("X is not running"), shown in
+     the window. If the app exits mid-stream, silence follows; a restarted
+     app has a new process and is not followed until sending restarts.
+   - **PipeWire:** a `support.null-audio-sink` node, "EchoSync (app
+     capture)", owned by our connection. Each of the app's output streams
+     gets a `target.object` entry in the `default` metadata naming the
+     sink's serial (as pavucontrol and `wpctl` move streams); streams it
+     opens later are moved too. On stop the entries are removed and the
+     streams go back to the default output. The app is then heard only
+     on the receiver. The sink has `priority.session = -1`: at equal
+     priority WirePlumber made it the default output, and other apps
+     followed. Checked on the Ubuntu VM (WirePlumber 0.5.13) with
+     `pw-play` (440 Hz) and `pw-cat` (880 Hz) on a test sink: capturing
+     `pw-play` gave the 440 Hz tone alone, SNR 83.9 dB, no glitches;
+     `pw-cat` stayed on the test sink; both were back on it afterwards
+     with no metadata left. A `pw-cat` started 2 s into a capture of
+     `pw-cat` was moved: silence, then the tone. On that VM the only sink
+     is PipeWire's "Dummy Output", which exists only while no other sink
+     does: once the EchoSync sink appears, every stream moves to it. Real
+     outputs do not do that. Not pinned to vCPU 3, 1.3 s of 4 s were
+     silence-filled (the VM's late wake-ups; the sink runs on a timer).
 5. **Latency reporting and playback modes.** Video players keep lip sync
    the same way they do with Bluetooth headphones: the audio is the clock.
    The player asks the audio system how late its samples are heard and holds

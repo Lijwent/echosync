@@ -7,11 +7,14 @@
 //!   output: WASAPI on Windows, PipeWire on Linux. Write to it through
 //!   [`PlaybackStream`] (an `AudioSink`).
 //! - **Outputs:** [`list_outputs`] names the outputs both can be pointed at.
+//! - **Apps:** [`list_apps`] names the apps playing audio; capture can take only
+//!   one of them ([`CaptureConfig::app`]).
 //!
 //! Every backend runs its own thread and exchanges audio with the caller
 //! through a lock-free `rtrb` ring buffer. The OS converts to and from the
 //! fixed stream format, f32 at the configured rate and channel count.
 
+mod apps;
 mod backend;
 mod devices;
 // No capture backend on Android yet (sending from Android is v2).
@@ -29,6 +32,7 @@ mod pipewire;
 #[cfg(windows)]
 mod wasapi;
 
+pub use apps::{list_apps, AudioApp};
 pub use backend::AudioError;
 pub use capture::{open_system_capture, CaptureConfig};
 pub use capture_stream::{CaptureStats, CapturedStream};

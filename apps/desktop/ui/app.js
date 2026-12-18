@@ -109,10 +109,11 @@ function render() {
 // ---- audio outputs -------------------------------------------------------
 
 let outputs = [];
+let apps = [];
 
 async function loadOutputs() {
   try {
-    outputs = await invoke("list_outputs");
+    [outputs, apps] = await Promise.all([invoke("list_outputs"), invoke("list_apps")]);
   } catch (e) {
     log(`Could not list the audio outputs: ${e}`, "error");
   }
@@ -120,19 +121,39 @@ async function loadOutputs() {
 }
 
 /// "Default output", the outputs, and a chosen one that is not there now.
+function outputOptions(chosen, prefix) {
+  const options = [new Option("Default output", "")];
+  for (const o of outputs) options.push(new Option(o.name, prefix + o.id));
+  if (chosen && !outputs.some((o) => o.id === chosen)) {
+    options.push(new Option(`${chosen} (not connected)`, prefix + chosen));
+  }
+  return options;
+}
+
 function renderOutputs() {
-  const pairs = [["capture-device", state.settings.capture_device],
-                 ["playback-device", state.settings.playback_device]];
-  for (const [id, chosen] of pairs) {
-    const sel = $(id);
-    if (document.activeElement === sel) continue;
-    const options = [new Option("Default output", "")];
-    for (const o of outputs) options.push(new Option(o.name, o.id));
-    if (chosen && !outputs.some((o) => o.id === chosen)) {
-      options.push(new Option(`${chosen} (not connected)`, chosen));
+  const s = state.settings;
+  const play = $("playback-device");
+  if (document.activeElement !== play) {
+    play.replaceChildren(...outputOptions(s.playback_device, ""));
+    play.value = s.playback_device || "";
+  }
+  // "From": an output (out:ID), or only one app (app:ID).
+  const from = $("capture-device");
+  if (document.activeElement !== from) {
+    const group = document.createElement("optgroup");
+    group.label = "Only one app";
+    for (const a of apps) group.append(new Option(a.name, "app:" + a.id));
+    if (s.capture_app && !apps.some((a) => a.id === s.capture_app)) {
+      group.append(new Option(`${s.capture_app} (not playing now)`, "app:" + s.capture_app));
     }
-    sel.replaceChildren(...options);
-    sel.value = chosen || "";
+    if (!group.children.length) {
+      const none = new Option("No app is playing audio", "");
+      none.disabled = true;
+      group.append(none);
+    }
+    from.replaceChildren(...outputOptions(s.capture_device, "out:"), group);
+    from.value = s.capture_app ? "app:" + s.capture_app
+      : s.capture_device ? "out:" + s.capture_device : "";
   }
 }
 
@@ -368,7 +389,11 @@ listen("error", (ev) => error(ev.payload));
 refresh();
 
 $("capture-device").addEventListener("change", (ev) => {
-  invoke("set_capture_device", { id: ev.target.value || null });
+  const v = ev.target.value;
+  invoke("set_capture", {
+    device: v.startsWith("out:") ? v.slice(4) : null,
+    onlyApp: v.startsWith("app:") ? v.slice(4) : null,
+  });
 });
 $("playback-device").addEventListener("change", (ev) => {
   invoke("set_playback_device", { id: ev.target.value || null });

@@ -184,10 +184,24 @@ fn list_outputs() -> Result<Vec<Value>, String> {
         .collect())
 }
 
-/// Sends the sound of this output (`None`: the default one).
+/// The apps playing audio, for "From".
 #[tauri::command]
-fn set_capture_device(app: AppHandle, id: Option<String>) {
-    save_settings(&app, |s| s.capture_device = id.filter(|i| !i.is_empty()));
+fn list_apps() -> Result<Vec<Value>, String> {
+    let list = echosync_audio::list_apps().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|a| serde_json::json!({ "id": a.id, "name": a.name }))
+        .collect())
+}
+
+/// Sends the sound of this output (`None`: the default one), or only this
+/// app's.
+#[tauri::command]
+fn set_capture(app: AppHandle, device: Option<String>, only_app: Option<String>) {
+    save_settings(&app, |s| {
+        s.capture_device = device.filter(|i| !i.is_empty());
+        s.capture_app = only_app.filter(|i| !i.is_empty());
+    });
     sending::restart(&app);
 }
 
@@ -273,7 +287,8 @@ fn main() {
             stop_receiving,
             set_receive_on_start,
             list_outputs,
-            set_capture_device,
+            list_apps,
+            set_capture,
             set_playback_device,
             open_pairing,
             accept_invite,

@@ -26,6 +26,7 @@ pub fn start(app: &AppHandle) {
         name: state.name.clone(),
         source: Source::System(CaptureConfig {
             device: inner.settings.capture_device.clone(),
+            app: inner.settings.capture_app.clone(),
             ..CaptureConfig::default()
         }),
         mode: inner.settings.mode(),

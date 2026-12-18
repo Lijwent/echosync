@@ -238,6 +238,7 @@ mod tests {
             sample_rate: 1000,
             channels: 2,
             device: None,
+            app: None,
             silence_after: Duration::from_millis(30),
             max_buffered: Duration::from_millis(100),
         }

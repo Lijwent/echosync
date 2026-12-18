@@ -8,6 +8,7 @@
 //! channel count. PipeWire's adapter converts to and from the graph format,
 //! so no resampling happens in EchoSync.
 
+pub(crate) mod app;
 pub(crate) mod capture;
 pub(crate) mod playback;
 
@@ -21,6 +22,8 @@ use pw::spa::pod::Pod;
 use std::any::Any;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+
+pub(crate) use app::stream_app;
 
 /// Stops the PipeWire thread when dropped.
 pub(crate) struct Guard {
@@ -45,10 +48,13 @@ pub(crate) fn err(what: &'static str) -> impl Fn(pw::Error) -> String {
 
 /// Starts a PipeWire thread. `setup` runs on that thread: it creates and
 /// connects the stream, and returns whatever must stay alive while it runs.
+/// It may run the main loop itself ([`roundtrip`]).
 pub(crate) fn start(
     thread_name: &str,
     state: Arc<BackendState>,
-    setup: impl FnOnce(pw::core::CoreRc) -> Result<Box<dyn Any>, String> + Send + 'static,
+    setup: impl FnOnce(&pw::core::CoreRc, &pw::main_loop::MainLoopRc) -> Result<Box<dyn Any>, String>
+        + Send
+        + 'static,
 ) -> Result<Guard, AudioError> {
     let (quit_tx, quit_rx) = pw::channel::channel::<()>();
     let thread = backend::spawn(thread_name, state, move |ready| {
@@ -58,18 +64,41 @@ pub(crate) fn start(
         let core = context.connect_rc(None).map_err(err(
             "cannot connect to the PipeWire daemon (is PipeWire running?)",
         ))?;
-        let keep_alive = setup(core)?;
+        let keep_alive = setup(&core, &mainloop)?;
         let ml = mainloop.clone();
-        let _quit = quit_rx.attach(mainloop.loop_(), move |()| ml.quit());
+        let quit = quit_rx.attach(mainloop.loop_(), move |()| ml.quit());
         let _ = ready.send(Ok(()));
         mainloop.run();
+        drop(quit);
+        // Dropping may send last requests (an app capture gives the app's
+        // streams back): let them reach the daemon before disconnecting.
         drop(keep_alive);
+        roundtrip(&core, &mainloop);
         Ok(())
     })?;
     Ok(Guard {
         quit: Some(quit_tx),
         thread: Some(thread),
     })
+}
+
+/// Runs the main loop until the daemon has handled every request sent so
+/// far, or for at most a second.
+pub(crate) fn roundtrip(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) {
+    let Ok(pending) = core.sync(0) else { return };
+    let ml = mainloop.clone();
+    let _done = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == pending {
+                ml.quit();
+            }
+        })
+        .register();
+    let ml = mainloop.clone();
+    let timer = mainloop.loop_().add_timer(move |_| ml.quit());
+    let _ = timer.update_timer(Some(std::time::Duration::from_secs(1)), None);
+    mainloop.run();
 }
 
 /// Common stream properties; `role` is "Capture" or "Playback".

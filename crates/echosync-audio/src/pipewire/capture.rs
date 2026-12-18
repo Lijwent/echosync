@@ -2,9 +2,11 @@
 //!
 //! `stream.capture.sink = true` tells the session manager (WirePlumber) to link
 //! the stream to the *monitor* ports of the default sink, so it records what is
-//! being played.
+//! being played. With [`CaptureConfig::app`], that sink is EchoSync's own
+//! virtual sink, with the app's streams moved to it ([`super::app`]).
 
-use super::{connect, err, negotiated_format, start, stream_props};
+use super::app::{AppMover, SINK_NAME};
+use super::{connect, err, negotiated_format, roundtrip, start, stream_props};
 use crate::backend::AudioError;
 use crate::capture::CaptureConfig;
 use crate::capture_stream::CapturedStream;
@@ -14,15 +16,23 @@ use pw::spa;
 pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> {
     let (writer, pending) = CapturedStream::channel(&config);
     let state = writer.shared.clone();
-    let guard = start("echosync-pw-capture", state, move |core| {
-        let mut props = stream_props(
-            "Capture",
-            "echosync-capture",
-            config.sample_rate,
-            config.device.as_deref(),
-        );
+    let guard = start("echosync-pw-capture", state, move |core, mainloop| {
+        let mover = match &config.app {
+            Some(app) => {
+                let m = AppMover::start(core, app, config.sample_rate, config.channels)?;
+                // The sink must exist before the stream asks for it.
+                roundtrip(core, mainloop);
+                Some(m)
+            }
+            None => None,
+        };
+        let target = match mover {
+            Some(_) => Some(SINK_NAME),
+            None => config.device.as_deref(),
+        };
+        let mut props = stream_props("Capture", "echosync-capture", config.sample_rate, target);
         props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
-        let stream = pw::stream::StreamRc::new(core, "EchoSync system capture", props)
+        let stream = pw::stream::StreamRc::new(core.clone(), "EchoSync system capture", props)
             .map_err(err("stream"))?;
 
         let want = (config.sample_rate, config.channels as u32);
@@ -71,7 +81,7 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
             config.sample_rate,
             config.channels,
         )?;
-        Ok(Box::new((stream, listener)))
+        Ok(Box::new((stream, listener, mover)))
     })?;
     Ok(pending.finish(Box::new(guard)))
 }
