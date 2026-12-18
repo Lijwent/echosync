@@ -76,6 +76,7 @@ cargo run -p echosync-cli -- send
 cargo run -p echosync-cli -- send "Living room"                  # by name, when there are several
 cargo run -p echosync-cli -- send 192.168.1.20 --pin 123456      # by address (discovery blocked)
 cargo run -p echosync-cli -- send 'echosync://192.168.1.20:47000?fp=…&pin=…'   # the receiver's link
+cargo run -p echosync-cli -- send --qr                         # no terminal: wait for the phone to scan the code
 cargo run -p echosync-cli -- send --device "Speakers (Realtek(R) Audio)"   # Windows: friendly name
 cargo run -p echosync-cli -- send --device alsa_output.pci-0000_00_1f.3.analog-stereo   # PipeWire: node name
 

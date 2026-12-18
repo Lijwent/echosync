@@ -70,6 +70,11 @@ pub enum RejectReason {
     TooManyAttempts,
     /// Incompatible control protocol; carries the receiver's version.
     VersionMismatch(u16),
+    /// Answer to an untrusted sender's `Hello` without a PIN when the
+    /// receiver scanned that sender's invite (QR code): pair now, with the
+    /// invite's PIN. Lets a sender wait for the scan without spending a PIN
+    /// attempt on each check.
+    InviteReady,
 }
 
 impl std::fmt::Display for RejectReason {
@@ -86,6 +91,12 @@ impl std::fmt::Display for RejectReason {
             }
             RejectReason::VersionMismatch(v) => {
                 write!(f, "incompatible versions (receiver speaks control protocol v{v}, we speak v{CONTROL_VERSION})")
+            }
+            RejectReason::InviteReady => {
+                write!(
+                    f,
+                    "the receiver scanned this device's code: pair with its PIN"
+                )
             }
         }
     }

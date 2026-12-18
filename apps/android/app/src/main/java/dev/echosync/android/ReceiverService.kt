@@ -47,6 +47,10 @@ class ReceiverService : Service(), ReceiverListener {
                 return START_NOT_STICKY
             }
             ACTION_PAIR -> receiver?.openPairing()
+            ACTION_INVITE -> {
+                if (receiver == null) start(null)
+                acceptInvite(intent.getStringExtra(EXTRA_LINK).orEmpty())
+            }
             else -> if (receiver == null) start(intent?.getStringExtra(EXTRA_RECORD_WAV))
         }
         return START_NOT_STICKY
@@ -73,6 +77,17 @@ class ReceiverService : Service(), ReceiverListener {
             ),
             this,
         )
+    }
+
+    /** A sender's pairing code was scanned (or opened as a link and confirmed). */
+    private fun acceptInvite(link: String) {
+        val name = receiver?.acceptInvite(link)
+        ReceiverState.update {
+            it.copy(
+                message = if (name == null) "That is not an EchoSync pairing code"
+                else "Pairing with $name: it connects within a few seconds",
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -202,6 +217,8 @@ class ReceiverService : Service(), ReceiverListener {
         const val TAG = "EchoSync"
         const val ACTION_STOP = "dev.echosync.android.STOP"
         const val ACTION_PAIR = "dev.echosync.android.PAIR"
+        const val ACTION_INVITE = "dev.echosync.android.INVITE"
+        const val EXTRA_LINK = "link"
         const val EXTRA_RECORD_WAV = "record_wav"
         const val PORT: UShort = 47000u
         private const val CHANNEL_ID = "receiver"

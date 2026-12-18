@@ -183,6 +183,21 @@ impl Receiver {
         self.controls.open_pairing();
     }
 
+    /// A sender's pairing code (`echosync://pair?…`, its QR code) was
+    /// scanned: lets that sender pair for the next 5 minutes. Returns the
+    /// sender's name (its short ID if it has none), or null if `link` is not
+    /// a pairing code.
+    pub fn accept_invite(&self, link: String) -> Option<String> {
+        let invite = echosync_net::Invite::parse(&link).ok()?;
+        let name = if invite.name.is_empty() {
+            invite.fingerprint.short()
+        } else {
+            invite.name.clone()
+        };
+        self.controls.accept_invite(invite);
+        Some(name)
+    }
+
     /// Stops the receiver and waits for it to end (a few milliseconds).
     pub fn stop(&self) {
         self.controls.stop();

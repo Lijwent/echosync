@@ -422,6 +422,24 @@ Rules:
     because each leg sees a different certificate.
   - The link's fingerprint is checked before pairing starts.
   - The window closes after one successful pairing.
+  - **The other way round, for a phone receiver (M4):** a PC has no camera
+    to scan the receiver's code, but the phone does. When `echosync send`
+    meets an unpaired receiver, it also shows *its own* code,
+    `echosync://pair?fp=<sender fingerprint>&pin=<fresh PIN>&name=<name>`,
+    next to the PIN prompt. Scanning it in the app (or opening the link from
+    the system camera, after a confirmation, since any app could send it)
+    lets that one fingerprint pair with that PIN for 5 minutes, with or
+    without the pairing window open (`Listener::accept_invite`;
+    `echosync receive --invite LINK` on a PC). Meanwhile the sender checks
+    once a second with a `Hello` without a PIN (`ConnectOptions::probe`).
+    An untrusted sender's probe gets `NotPaired`, and costs no PIN attempt.
+    Once the invite is in, the answer is `Reject(InviteReady)`, and the
+    sender pairs with SPAKE2 as usual, using the invite's PIN, so both sides
+    still prove knowledge of the PIN and pin each other's certificates. A
+    wrong PIN spends the invite. Other senders still face the window's own
+    PIN. The receiver reports a repeated refusal from the same address only
+    once every 30 s, so the probes don't flood its log. Without a terminal,
+    `send --qr` waits for the scan (up to 5 minutes).
 - **Discovery:** the receiver advertises `_echosync._udp.local.` with
   `mdns-sd` (TXT: `fp`, `v`, `name`), skipping loopback interfaces. A bare
   `echosync send` browses for up to 3 s and stops early on a paired receiver.
@@ -502,7 +520,7 @@ Rules:
 | **M1 – Desktop MVP** ✅ | WASAPI loopback + PipeWire capture ✅, WASAPI + PipeWire playback ✅, Opus ✅, plain UDP ✅, validated in a Windows 11 VM ✅ | Music from a Windows PC plays on a Linux PC with < 100 ms latency |
 | **M2 – Robustness** 🚧 | Adaptive jitter buffer ✅, drift PI controller ✅, receiver reports + sender adaptation ✅, pitch-based raw/PCM concealment ✅, end-to-end output comparison (`compare`, e2e tests) ✅ | 1-hour Wi‑Fi session with no underruns and drift corrected |
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
-| **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR scan / `NsdManager` | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
+| **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR pairing (phone scans the sender's code) ✅, `NsdManager` if needed | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
 

@@ -3,10 +3,14 @@ package dev.echosync.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +36,9 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -43,6 +51,9 @@ import dev.echosync.ffi.forgetSender
 import dev.echosync.ffi.pairedSenders
 
 class MainActivity : ComponentActivity() {
+    /** A pairing link opened from another app, waiting for the user's OK. */
+    private var linkToConfirm by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -52,7 +63,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
-        handleTestIntent(intent)
+        handleIntent(intent)
         setContent {
             val ctx = LocalContext.current
             val dark = isSystemInDarkTheme()
@@ -65,17 +76,46 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
                     val ui by ReceiverState.ui.collectAsStateWithLifecycle()
-                    Screen(
-                        ui = ui,
-                        name = ReceiverService.deviceName(this),
-                        onStart = { startReceiver(null) },
-                        onStop = { sendToService(ReceiverService.ACTION_STOP) },
-                        onPair = { sendToService(ReceiverService.ACTION_PAIR) },
-                        onForget = { fp ->
-                            forgetSender(filesDir.absolutePath, fp)
-                            ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
-                        },
-                    )
+                    var scanning by remember { mutableStateOf(false) }
+                    val cameraPermission = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission(),
+                    ) { granted ->
+                        if (granted) scanning = true
+                        else ReceiverState.update { it.copy(message = "Scanning needs the camera permission") }
+                    }
+                    if (scanning) {
+                        BackHandler { scanning = false }
+                        QrScanner(
+                            onCode = { scanning = false; acceptInvite(it) },
+                            onCancel = { scanning = false },
+                        )
+                    } else {
+                        Screen(
+                            ui = ui,
+                            name = ReceiverService.deviceName(this),
+                            onStart = { startReceiver(null) },
+                            onStop = { sendToService(ReceiverService.ACTION_STOP) },
+                            onPair = { sendToService(ReceiverService.ACTION_PAIR) },
+                            onScan = {
+                                if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                    scanning = true
+                                } else {
+                                    cameraPermission.launch(Manifest.permission.CAMERA)
+                                }
+                            },
+                            onForget = { fp ->
+                                forgetSender(filesDir.absolutePath, fp)
+                                ReceiverState.update { it.copy(paired = pairedSenders(filesDir.absolutePath)) }
+                            },
+                        )
+                    }
+                    linkToConfirm?.let { link ->
+                        ConfirmInvite(
+                            link = link,
+                            onConfirm = { linkToConfirm = null; acceptInvite(link) },
+                            onDismiss = { linkToConfirm = null },
+                        )
+                    }
                 }
             }
         }
@@ -83,7 +123,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val data = intent?.data?.toString()
+        if (intent?.action == Intent.ACTION_VIEW && data?.startsWith(INVITE_PREFIX) == true) {
+            // Any app or web page can open such a link: ask first.
+            linkToConfirm = data
+        }
         handleTestIntent(intent)
+    }
+
+    /** Lets the sender in the scanned code pair, starting the receiver if needed. */
+    private fun acceptInvite(link: String) {
+        val i = Intent(this, ReceiverService::class.java)
+            .setAction(ReceiverService.ACTION_INVITE)
+            .putExtra(ReceiverService.EXTRA_LINK, link)
+        if (ReceiverState.ui.value.running) startService(i) else ContextCompat.startForegroundService(this, i)
     }
 
     /**
@@ -119,6 +176,7 @@ private fun Screen(
     onStart: () -> Unit,
     onStop: () -> Unit,
     onPair: () -> Unit,
+    onScan: () -> Unit,
     onForget: (String) -> Unit,
 ) {
     Column(
@@ -160,6 +218,7 @@ private fun Screen(
                         Button(onClick = onStart) { Text("Start receiving") }
                     }
                 }
+                OutlinedButton(onClick = onScan) { Text("Scan a sender's code") }
             }
         }
 
@@ -188,7 +247,7 @@ private fun PairingCard(pin: String, link: String?) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Pair a sender", style = MaterialTheme.typography.titleMedium)
-            Text("On the PC, run echosync send and enter this PIN:")
+            Text("On the PC, run echosync send and enter this PIN, or scan the code it shows:")
             Text(
                 "${pin.take(3)} ${pin.drop(3)}",
                 fontSize = 44.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
@@ -224,6 +283,21 @@ private fun Stat(label: String, value: String) {
         Text(label, Modifier.weight(0.42f), color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, Modifier.weight(0.58f), style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+@Composable
+private fun ConfirmInvite(link: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val uri = Uri.parse(link)
+    val name = uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: "a sender"
+    // Same short form as `echosync devices`: the first 16 hex digits in fours.
+    val id = uri.getQueryParameter("fp").orEmpty().take(16).chunked(4).joinToString("-")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Pair with $name?") },
+        text = { Text("Device ID $id. Only continue if you just scanned the code on your own PC.") },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Pair") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 /** `HOST:PORT` from an `echosync://HOST:PORT?...` link. */

@@ -265,6 +265,9 @@ pub struct ConnectOptions {
     pub pin: Option<String>,
     /// The receiver's fingerprint when known out of band (QR code / link).
     pub expected: Option<Fingerprint>,
+    /// Ask an untrusted receiver whether it scanned our invite, without a
+    /// PIN: it answers [`RejectReason::InviteReady`] if so, else `NotPaired`.
+    pub probe: bool,
     pub timeout: Duration,
     /// Bytes of audio datagrams that may wait to be sent before quinn drops
     /// the oldest; see [`audio_send_buffer`].
@@ -356,7 +359,7 @@ async fn connect_inner(
             });
         }
     }
-    if opts.pin.is_none() && !trust.is_trusted(&receiver_fp, PeerRole::Receiver) {
+    if opts.pin.is_none() && !opts.probe && !trust.is_trusted(&receiver_fp, PeerRole::Receiver) {
         conn.close(CLOSE_NORMAL.into(), b"pin required");
         return Err(NetError::PinRequired {
             fingerprint: receiver_fp,
@@ -446,9 +449,38 @@ struct PairingWindow {
     failures: u32,
 }
 
+/// A sender's invite, scanned on the receiver: pairing open to that one
+/// sender, with its PIN.
+struct ScannedInvite {
+    fingerprint: Fingerprint,
+    pin: String,
+    expires: std::time::Instant,
+}
+
+/// How long a scanned invite waits for its sender.
+pub const INVITE_LIFETIME: Duration = Duration::from_secs(300);
+
 struct Shared {
     trust: TrustStore,
     pairing: Option<PairingWindow>,
+    invite: Option<ScannedInvite>,
+}
+
+impl Shared {
+    /// The PIN of a live invite from `fp`.
+    fn invite_pin(&mut self, fp: &Fingerprint) -> Option<String> {
+        if self
+            .invite
+            .as_ref()
+            .is_some_and(|i| i.expires <= std::time::Instant::now())
+        {
+            self.invite = None;
+        }
+        self.invite
+            .as_ref()
+            .filter(|i| i.fingerprint == *fp)
+            .map(|i| i.pin.clone())
+    }
 }
 
 /// A receiver endpoint accepting senders.
@@ -476,6 +508,17 @@ impl Listener {
             failures: 0,
         });
         pin
+    }
+
+    /// Accepts a sender's invite (its QR code, scanned here): that sender may
+    /// pair with the invite's PIN for [`INVITE_LIFETIME`], whether or not
+    /// the pairing window is open. Replaces an earlier invite.
+    pub fn accept_invite(&self, invite: &crate::Invite) {
+        self.shared.lock().unwrap().invite = Some(ScannedInvite {
+            fingerprint: invite.fingerprint,
+            pin: invite.pin.clone(),
+            expires: std::time::Instant::now() + INVITE_LIFETIME,
+        });
     }
 
     pub fn close_pairing(&self) {
@@ -516,6 +559,7 @@ pub fn listen(
     let shared = Arc::new(Mutex::new(Shared {
         trust,
         pairing: None,
+        invite: None,
     }));
     let (events_tx, events) = std_mpsc::channel();
     let ep = endpoint.clone();
@@ -540,6 +584,8 @@ pub fn listen(
                 };
                 let event = match result {
                     Ok(s) => ListenerEvent::Connected(s),
+                    // Not a refusal to report: the sender pairs next.
+                    Err(NetError::Rejected(RejectReason::InviteReady)) => return,
                     Err(e) => ListenerEvent::Refused {
                         addr,
                         reason: e.to_string(),
@@ -599,12 +645,15 @@ async fn accept_inner(
     let mut newly_paired = false;
     match pake {
         Some(sender_msg) => {
-            let pin = shared
-                .lock()
-                .unwrap()
-                .pairing
-                .as_ref()
-                .map(|w| w.pin.clone());
+            // An invite scanned from this sender takes precedence over the
+            // pairing window: its PIN is the one the sender holds.
+            let (pin, invited) = {
+                let mut s = shared.lock().unwrap();
+                match s.invite_pin(&sender_fp) {
+                    Some(p) => (Some(p), true),
+                    None => (s.pairing.as_ref().map(|w| w.pin.clone()), false),
+                }
+            };
             let Some(pin) = pin else {
                 return Err(reject(&conn, &mut send, RejectReason::PairingClosed).await);
             };
@@ -622,6 +671,12 @@ async fn accept_inner(
                 m => return Err(unexpected(&m)),
             };
             if !key.verify(&mac) {
+                if invited {
+                    // The sender holds the invite's PIN, so a mismatch is
+                    // no typo: the invite is spent.
+                    shared.lock().unwrap().invite = None;
+                    return Err(reject(&conn, &mut send, RejectReason::WrongPin).await);
+                }
                 let new_pin = {
                     let mut s = shared.lock().unwrap();
                     match s.pairing.as_mut() {
@@ -658,6 +713,7 @@ async fn accept_inner(
                 });
                 s.trust.save()?;
                 s.pairing = None;
+                s.invite = None;
             }
             newly_paired = true;
             let _ = events.send(ListenerEvent::Paired {
@@ -666,13 +722,20 @@ async fn accept_inner(
             });
         }
         None => {
-            let trusted = shared
-                .lock()
-                .unwrap()
-                .trust
-                .is_trusted(&sender_fp, PeerRole::Sender);
+            let (trusted, invited) = {
+                let mut s = shared.lock().unwrap();
+                (
+                    s.trust.is_trusted(&sender_fp, PeerRole::Sender),
+                    s.invite_pin(&sender_fp).is_some(),
+                )
+            };
             if !trusted {
-                return Err(reject(&conn, &mut send, RejectReason::NotPaired).await);
+                let reason = if invited {
+                    RejectReason::InviteReady
+                } else {
+                    RejectReason::NotPaired
+                };
+                return Err(reject(&conn, &mut send, reason).await);
             }
         }
     }

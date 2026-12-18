@@ -26,6 +26,7 @@ fn opts(pin: Option<&str>) -> ConnectOptions {
         name: "test sender".into(),
         pin: pin.map(str::to_string),
         expected: None,
+        probe: false,
         timeout: Duration::from_secs(5),
         // Raw f32, 3 ms frames: the largest stream the CLI sends.
         send_buffer: echosync_net::audio_send_buffer(3_072_000, Duration::from_millis(3)),
@@ -114,6 +115,88 @@ fn pair_then_reconnect_without_pin() {
     let s2 = connect(&sid, &mut trust, addr, &opts(None)).unwrap();
     assert!(!s2.peer().newly_paired);
     assert!(matches!(next_outcome(&l), ListenerEvent::Connected(_)));
+}
+
+#[test]
+fn pair_through_a_scanned_invite() {
+    let (rid, l) = receiver(TrustStore::in_memory());
+    let addr = l.local_addr();
+    let sid = Identity::generate().unwrap();
+    let other = Identity::generate().unwrap();
+    let mut trust = TrustStore::in_memory();
+    let probe = ConnectOptions {
+        probe: true,
+        ..opts(None)
+    };
+    // The window is open with its own PIN, as on a fresh phone.
+    let window_pin = l.open_pairing();
+
+    // Not scanned yet: probing costs nothing.
+    match connect(&sid, &mut trust, addr, &probe) {
+        Err(NetError::Rejected(RejectReason::NotPaired)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    let invite = Invite {
+        fingerprint: sid.fingerprint,
+        pin: if window_pin == "111111" {
+            "222222"
+        } else {
+            "111111"
+        }
+        .into(),
+        name: "test sender".into(),
+    };
+    l.accept_invite(&Invite::parse(&invite.link()).unwrap());
+
+    // Another sender still gets the window's rules, not the invite.
+    let mut other_trust = TrustStore::in_memory();
+    match connect(&other, &mut other_trust, addr, &probe) {
+        Err(NetError::Rejected(RejectReason::NotPaired)) => {}
+        r => panic!("{:?}", r.err()),
+    }
+    match connect(&other, &mut other_trust, addr, &opts(Some(&invite.pin))) {
+        Err(NetError::Rejected(RejectReason::WrongPin)) => {}
+        r => panic!("{:?}", r.err()),
+    }
+
+    // The invited sender is told to go ahead, and pairs with its PIN.
+    match connect(&sid, &mut trust, addr, &probe) {
+        Err(NetError::Rejected(RejectReason::InviteReady)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    let s = connect(&sid, &mut trust, addr, &opts(Some(&invite.pin))).unwrap();
+    assert!(s.peer().newly_paired);
+    assert!(trust.is_trusted(&rid.fingerprint, PeerRole::Receiver));
+    assert!(l.pairing_pin().is_none(), "window closes after pairing");
+    drop(s);
+
+    // Spent: a second sender with the same code is refused.
+    match connect(&other, &mut other_trust, addr, &probe) {
+        Err(NetError::Rejected(RejectReason::NotPaired)) => {}
+        r => panic!("{:?}", r.err()),
+    }
+}
+
+#[test]
+fn a_wrong_pin_spends_an_invite() {
+    let (_rid, l) = receiver(TrustStore::in_memory());
+    let addr = l.local_addr();
+    let sid = Identity::generate().unwrap();
+    let mut trust = TrustStore::in_memory();
+    l.accept_invite(&Invite {
+        fingerprint: sid.fingerprint,
+        pin: "123456".into(),
+        name: String::new(),
+    });
+    match connect(&sid, &mut trust, addr, &opts(Some("654321"))) {
+        Err(NetError::Rejected(RejectReason::WrongPin)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    // Gone, and the pairing window was never open.
+    match connect(&sid, &mut trust, addr, &opts(Some("123456"))) {
+        Err(NetError::Rejected(RejectReason::PairingClosed)) => {}
+        other => panic!("{:?}", other.err()),
+    }
 }
 
 #[test]

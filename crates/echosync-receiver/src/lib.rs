@@ -13,8 +13,8 @@ use echosync_core::{
     Resampler,
 };
 use echosync_net::{
-    advertise, listen, local_ip, pairing_link, Fingerprint, Identity, ListenOptions, ListenerEvent,
-    Session, TrustStore, DEFAULT_PORT,
+    advertise, listen, local_ip, pairing_link, Fingerprint, Identity, Invite, ListenOptions,
+    ListenerEvent, Session, TrustStore, DEFAULT_PORT,
 };
 use echosync_proto::{seq_diff, AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
 use std::net::SocketAddr;
@@ -73,6 +73,7 @@ impl Default for ReceiverOptions {
 pub struct Controls {
     stop: AtomicBool,
     pair: AtomicBool,
+    invite: std::sync::Mutex<Option<Invite>>,
 }
 
 impl Controls {
@@ -92,6 +93,11 @@ impl Controls {
     /// Opens pairing (a new PIN) for a new sender.
     pub fn open_pairing(&self) {
         self.pair.store(true, Ordering::Relaxed);
+    }
+
+    /// A sender's invite was scanned: let that sender pair with its PIN.
+    pub fn accept_invite(&self, invite: Invite) {
+        *self.invite.lock().unwrap() = Some(invite);
     }
 }
 
@@ -255,11 +261,15 @@ pub fn run(
     let mut peak = 0.0f32;
 
     let started = Instant::now();
+    let mut last_refusal: Option<((std::net::IpAddr, String), Instant)> = None;
     let mut last_report = Instant::now();
     while !controls.stopped() && opts.duration.is_none_or(|d| started.elapsed() < d) {
         if controls.pair.swap(false, Ordering::Relaxed) {
             let pin = listener.open_pairing();
             on_event(pairing_event(pin, false));
+        }
+        if let Some(invite) = controls.invite.lock().unwrap().take() {
+            listener.accept_invite(&invite);
         }
         while let Some(event) = listener.try_event() {
             match event {
@@ -279,7 +289,16 @@ pub fn run(
                     on_event(Event::Paired { name, fingerprint })
                 }
                 ListenerEvent::Refused { addr, reason } => {
-                    on_event(Event::Refused { addr, reason })
+                    // A sender waiting for its code to be scanned checks
+                    // once a second: report the first refusal only.
+                    let key = (addr.ip(), reason.clone());
+                    let repeat = last_refusal
+                        .as_ref()
+                        .is_some_and(|(k, t)| *k == key && t.elapsed() < REFUSAL_QUIET);
+                    last_refusal = Some((key, Instant::now()));
+                    if !repeat {
+                        on_event(Event::Refused { addr, reason })
+                    }
                 }
                 ListenerEvent::NewPin(pin) => on_event(pairing_event(pin, true)),
             }
@@ -526,6 +545,8 @@ pub fn run(
     Ok(())
 }
 
+/// The same refusal from the same address within this long is not reported again.
+const REFUSAL_QUIET: Duration = Duration::from_secs(30);
 /// How far the smoothed level must exceed its target (or a quarter of the
 /// target, if more) before frames are trimmed.
 const TRIM_MARGIN: Duration = Duration::from_millis(30);

@@ -11,9 +11,12 @@ Done:
   10+, `FULL_HIGH_PERF` before), `MulticastLock` so mDNS works
 - AAudio low-latency output (`echosync-audio/src/aaudio.rs`)
 - Compose UI: status, pairing PIN, live stats, paired senders (forget)
+- QR pairing: "Scan a sender's code" scans the code `echosync send` shows
+  for an unpaired receiver (CameraX + ZXing, no Play services). Opening an
+  `echosync://pair?…` link from another app (the system camera) asks for
+  confirmation first.
 
 Still to do:
-- QR-code pairing (scan the sender's link, show the receiver's)
 - `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones
 
 ## Building and running the app
@@ -37,6 +40,8 @@ adb shell am start -n dev.echosync.android/.MainActivity --ez start true \
     --es record_wav /data/data/dev.echosync.android/files/out.wav   # also record the output
 adb shell am start -n dev.echosync.android/.MainActivity --ez stop true
 adb shell run-as dev.echosync.android cat files/out.wav > out.wav  # then `echosync compare`
+# Pair without the camera: a waiting `send --qr` prints its link; open it, then tap Pair.
+adb shell "am start -a android.intent.action.VIEW -d 'echosync://pair?fp=…&pin=…&name=…'"
 ```
 
 On the test phone, logcat shows nothing from apps, not even `log -t`. Read the
@@ -186,3 +191,11 @@ foreground service), but two things came up:
   run, 90 s of tone with the phone dozing throughout: no loss, nothing
   concealed. One delay spike raised the target to 200 ms, and the level then
   held at 197–222 ms.
+
+**QR pairing (2026-12-18).** A fresh sender identity on WSL ran
+`send "moto e22" --qr`. Its link, opened on the phone with `am start -a VIEW`,
+showed the confirmation dialog. After tapping Pair, the sender printed
+"moto e22 scanned the code; pairing..." and streamed. The camera scanner opens
+and holds the camera, but decoding from the camera itself has not been tested
+yet: it needs a person holding the phone up to the screen. The emulator's
+virtual-scene camera showed only black in headless mode.

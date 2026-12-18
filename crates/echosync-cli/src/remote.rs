@@ -3,8 +3,9 @@
 
 use crate::{flag, opt, Result};
 use echosync_net::{
-    browse, config_dir, connect, default_device_name, normalize_pin, ConnectOptions, Discovered,
-    Fingerprint, Identity, NetError, PeerRole, Session, TrustStore, DEFAULT_PORT, TRUST_FILE,
+    browse, config_dir, connect, default_device_name, normalize_pin, random_pin, ConnectOptions,
+    Discovered, Fingerprint, Identity, Invite, NetError, PeerRole, Session, TrustStore,
+    DEFAULT_PORT, TRUST_FILE,
 };
 use echosync_proto::RejectReason;
 use std::io::{IsTerminal, Write};
@@ -242,19 +243,117 @@ pub fn resolve_target(arg: Option<&str>, trust: &TrustStore) -> Result<Target> {
     }
 }
 
-fn prompt_pin(name: &str) -> Result<String> {
+/// Lines typed on the terminal, read by one thread for the whole process:
+/// a PIN prompt can then also give up waiting (the receiver scanned our
+/// code) without leaving a second reader behind to swallow the next line.
+fn stdin_lines() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String>> {
+    static LINES: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<String>>> =
+        std::sync::OnceLock::new();
+    LINES.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                if line.is_err() || tx.send(line.unwrap_or_default()).is_err() {
+                    break;
+                }
+            }
+        });
+        std::sync::Mutex::new(rx)
+    })
+}
+
+/// How long `send` waits for the receiver to scan its code without a terminal.
+const SCAN_WAIT: Duration = Duration::from_secs(300);
+
+/// What ended the wait in [`pin_or_scan`].
+enum Waited {
+    /// Pair with this PIN (typed, or the invite's once scanned).
+    Pin(String),
+    /// The receiver still trusted us (we had forgotten it): connected.
+    Connected(Box<Session>),
+}
+
+/// Waits for the PIN typed on the terminal (when `interactive`) or for the
+/// receiver to scan `invite`, checking with a probe once a second.
+fn pin_or_scan(
+    id: &Identity,
+    trust: &mut TrustStore,
+    target: &Target,
+    opts: &ConnectOptions,
+    invite: &Invite,
+    interactive: bool,
+) -> Result<Waited> {
+    show_invite(invite);
+    let probe = ConnectOptions {
+        pin: None,
+        probe: true,
+        timeout: Duration::from_secs(2),
+        ..opts.clone()
+    };
+    let lines = interactive.then(stdin_lines);
+    let deadline = std::time::Instant::now() + SCAN_WAIT;
     loop {
-        print!("Enter the PIN shown on {name}: ");
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            return Err("no PIN entered".into());
+        if interactive {
+            print!("Enter the PIN shown on {}, or scan the code: ", target.name);
+            std::io::stdout().flush()?;
         }
-        match normalize_pin(&line) {
-            Some(p) => return Ok(p),
-            None => println!("a PIN has 6 digits"),
+        // One prompt per typed line; probes run in between.
+        loop {
+            match lines.map(|l| l.lock().unwrap().recv_timeout(Duration::from_secs(1))) {
+                Some(Ok(line)) => match normalize_pin(&line) {
+                    Some(p) => return Ok(Waited::Pin(p)),
+                    None => {
+                        println!("a PIN has 6 digits");
+                        break;
+                    }
+                },
+                Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => {
+                    return Err("no PIN entered".into())
+                }
+                Some(Err(_)) => {}
+                None => std::thread::sleep(Duration::from_secs(1)),
+            }
+            match connect_any(id, trust, target, &probe) {
+                Err(NetError::Rejected(RejectReason::InviteReady)) => {
+                    if interactive {
+                        println!();
+                    }
+                    println!("{} scanned the code; pairing...", target.name);
+                    return Ok(Waited::Pin(invite.pin.clone()));
+                }
+                // Not scanned yet, or a receiver that does not know invites;
+                // or briefly unreachable (a phone's Wi-Fi waking up).
+                Err(NetError::Rejected(RejectReason::NotPaired))
+                | Err(NetError::Timeout | NetError::Connection(_)) => {}
+                Ok(s) => return Ok(Waited::Connected(Box::new(s))),
+                Err(e) => return Err(e.into()),
+            }
+            if !interactive && std::time::Instant::now() > deadline {
+                return Err("the code was not scanned in time".into());
+            }
         }
     }
+}
+
+/// Prints a sender's invite as a QR code for the receiver's app to scan.
+fn show_invite(invite: &Invite) {
+    println!();
+    if let Ok(code) = qrcode::QrCode::new(invite.link().as_bytes()) {
+        use qrcode::render::unicode::Dense1x2;
+        let img = code
+            .render::<Dense1x2>()
+            .dark_color(Dense1x2::Light)
+            .light_color(Dense1x2::Dark)
+            .quiet_zone(true)
+            .build();
+        println!("{img}");
+    }
+    println!("  Scan this with the EchoSync app on the receiver (\"Scan a sender's code\"),");
+    println!(
+        "  or on a PC receiver: echosync receive --invite '{}'",
+        invite.link()
+    );
+    println!();
 }
 
 /// Tries each address of `target` until one answers.
@@ -276,7 +375,9 @@ fn connect_any(
 }
 
 /// Connects, asking for the PIN on the terminal when the receiver is not
-/// paired yet (or the PIN was wrong).
+/// paired yet (or the PIN was wrong), while showing a QR code the receiver
+/// can scan instead. Without a terminal, waits for the scan only if
+/// `wait_scan` (`--qr`).
 pub fn connect_to(
     id: &Identity,
     trust: &mut TrustStore,
@@ -284,39 +385,55 @@ pub fn connect_to(
     our_name: &str,
     pin: Option<String>,
     send_buffer: usize,
+    wait_scan: bool,
 ) -> Result<Session> {
     let interactive = std::io::stdin().is_terminal();
     let mut opts = ConnectOptions {
         name: our_name.to_string(),
         pin: pin.or_else(|| target.pin.clone()),
         expected: target.expected,
+        probe: false,
         // Per address; a LAN handshake takes milliseconds.
         timeout: Duration::from_secs(4),
         send_buffer,
     };
+    let invite = Invite {
+        fingerprint: id.fingerprint,
+        pin: random_pin(),
+        name: our_name.to_string(),
+    };
+    let can_wait = interactive || wait_scan;
     loop {
         match connect_any(id, trust, target, &opts) {
             Ok(s) => return Ok(s),
             Err(NetError::PinRequired { .. })
             | Err(NetError::Rejected(RejectReason::NotPaired))
-                if interactive && opts.pin.is_none() =>
+                if can_wait && opts.pin.is_none() =>
             {
                 println!(
                     "{} ({}) is not paired with this device yet.",
                     target.name, target.addr
                 );
-                opts.pin = Some(prompt_pin(&target.name)?);
+                match pin_or_scan(id, trust, target, &opts, &invite, interactive)? {
+                    Waited::Pin(p) => opts.pin = Some(p),
+                    Waited::Connected(s) => return Ok(*s),
+                }
             }
             Err(NetError::Rejected(
                 r @ (RejectReason::WrongPin | RejectReason::TooManyAttempts),
             )) if interactive => {
                 println!("{r}");
-                opts.pin = Some(prompt_pin(&target.name)?);
+                match pin_or_scan(id, trust, target, &opts, &invite, interactive)? {
+                    Waited::Pin(p) => opts.pin = Some(p),
+                    Waited::Connected(s) => return Ok(*s),
+                }
             }
             Err(e @ NetError::PinRequired { .. }) => {
-                return Err(
-                    format!("{e}: pass --pin, or the link shown by `echosync receive`").into(),
+                return Err(format!(
+                    "{e}: pass --pin, or the link shown by `echosync receive`, or --qr to \
+                     show a code for the receiver to scan"
                 )
+                .into())
             }
             // No QUIC answer at all: almost always a firewall on the receiver.
             Err(NetError::Timeout) => {

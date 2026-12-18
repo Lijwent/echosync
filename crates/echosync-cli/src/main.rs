@@ -10,11 +10,12 @@
 //!                    [--allow-any-address] [--buffer-ms auto|N] [--queue-ms 20]
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
+//!                    [--invite echosync://pair?…]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
 //!                 [--source system|tone|file:WAV] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
-//!                 [--seconds N] [--freq 440] [--loss 0.0]
+//!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
@@ -54,12 +55,13 @@ fn main() -> ExitCode {
                 "usage:\n  echosync receive [--bind ADDR] [--name NAME] [--pair] [--no-mdns] \
                  [--allow-any-address] [--buffer-ms auto|N] [--min-buffer-ms N] \
                  [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
-                 [--output system|none|wav:FILE] [--device NAME] [--seconds N]\n  \
+                 [--output system|none|wav:FILE] [--device NAME] [--seconds N] \
+                 [--invite LINK]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
                  [--source system|tone|file:WAV] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
-                 [--seconds N] [--freq HZ] [--loss P]\n  \
+                 [--seconds N] [--freq HZ] [--loss P] [--qr]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
@@ -257,10 +259,19 @@ fn send(args: &[String]) -> Result<()> {
     let send_buffer =
         echosync_net::audio_send_buffer(stream_bitrate, Duration::from_millis(cfg.frame_ms as u64));
     let name = remote::device_name(args)?;
+    let wait_scan = flag(args, "--qr");
     let (identity, mut trust) = remote::load_identity()?;
     let mut target = remote::resolve_target(target_arg.as_deref(), &trust)?;
     println!("connecting to {target}...");
-    let mut session = remote::connect_to(&identity, &mut trust, &target, &name, pin, send_buffer)?;
+    let mut session = remote::connect_to(
+        &identity,
+        &mut trust,
+        &target,
+        &name,
+        pin,
+        send_buffer,
+        wait_scan,
+    )?;
     // Paired now: reconnects must not try to pair again with the same PIN.
     target.pin = None;
 
@@ -492,7 +503,15 @@ fn send(args: &[String]) -> Result<()> {
                 }
             }
             println!("reconnecting to {target}...");
-            match remote::connect_to(&identity, &mut trust, &target, &name, None, send_buffer) {
+            match remote::connect_to(
+                &identity,
+                &mut trust,
+                &target,
+                &name,
+                None,
+                send_buffer,
+                wait_scan,
+            ) {
                 Ok(s) => {
                     // Restart the tone clock, or it would burst out every frame
                     // it "missed" while disconnected.
@@ -684,15 +703,20 @@ fn receive(args: &[String]) -> Result<()> {
         Event::Warning(w) => eprintln!("{w}"),
     }
     };
-    echosync_receiver::run(
-        &opts,
-        &identity,
-        trust,
-        &mut out,
-        &Controls::new(),
-        &mut on_event,
-    )
-    .map_err(|e| e as Box<dyn std::error::Error>)?;
+    let controls = Controls::new();
+    // A sender's code (shown by `send`), e.g. copied from its terminal.
+    let invite: String = opt(args, "--invite", String::new())?;
+    if !invite.is_empty() {
+        let invite = echosync_net::Invite::parse(&invite)?;
+        println!(
+            "accepting a pairing from {:?} ({})",
+            invite.name,
+            invite.fingerprint.short()
+        );
+        controls.accept_invite(invite);
+    }
+    echosync_receiver::run(&opts, &identity, trust, &mut out, &controls, &mut on_event)
+        .map_err(|e| e as Box<dyn std::error::Error>)?;
     if let Some(path) = wav_path {
         drop(out);
         let samples = std::mem::take(&mut *recording.lock().unwrap());
