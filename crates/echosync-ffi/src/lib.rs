@@ -9,7 +9,7 @@
 use echosync_audio::{open_system_playback, open_tapped_null_playback, PlaybackConfig};
 use echosync_net::{Identity, PeerRole, TrustStore, TRUST_FILE};
 use echosync_proto::StreamConfig;
-use echosync_receiver::{Controls, Event, ReceiverOptions, Status};
+use echosync_receiver::{BufferLimits, Controls, Event, ReceiverOptions, Status};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -60,6 +60,8 @@ pub struct ReceiverStatus {
     pub drift_ppm: f64,
     pub rtt_ms: f64,
     pub peak: f32,
+    /// "media" or "live", as the sender asked.
+    pub mode: String,
 }
 
 impl From<Status> for ReceiverStatus {
@@ -83,6 +85,7 @@ impl From<Status> for ReceiverStatus {
             drift_ppm: s.drift_ppm,
             rtt_ms: s.rtt_ms,
             peak: s.peak,
+            mode: s.mode.as_str().to_string(),
         }
     }
 }
@@ -261,14 +264,27 @@ pub fn forget_sender(config_dir: String, key: String) -> u32 {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// A phone in a pocket has its screen off, and its Wi‑Fi then dozes: every
-/// 20–60 s nothing arrives for ~210 ms (the access point holds the packets;
-/// pings stall the same way, so it is the radio, not the app, and Android
-/// offers no way to stop it). The buffer covers that from the start, not
-/// only after the first hole was measured and played as a glitch.
-const PHONE_MIN_BUFFER: Duration = Duration::from_millis(250);
-/// Rarer, longer holes (~300 ms seen) raise the target up to this.
-const PHONE_MAX_BUFFER: Duration = Duration::from_millis(500);
+/// Media (music, video a player can sync): a phone in a pocket has its
+/// screen off, and its Wi‑Fi then dozes. Every 20–60 s nothing arrives for
+/// ~210 ms, and packets queued behind a doze can be ~330 ms late (the access
+/// point holds them; pings stall the same way, so it is the radio, not the
+/// app, and Android offers no way to stop it). The buffer covers that from
+/// the start, not only after the first hole was measured and played as a
+/// glitch. With the screen off, the receive loop also sometimes misses its
+/// turn for up to ~70 ms: the device queue covers that.
+const PHONE_MEDIA: BufferLimits = BufferLimits {
+    min: Duration::from_millis(350),
+    max: Duration::from_millis(500),
+    queue: Duration::from_millis(100),
+};
+/// Live (games, calls): as little as a phone with its screen on needs
+/// (gaps up to ~70 ms). A doze is then a short dropout, not lasting lag:
+/// the cap keeps one from raising the target to its length for minutes.
+const PHONE_LIVE: BufferLimits = BufferLimits {
+    min: Duration::from_millis(40),
+    max: Duration::from_millis(150),
+    queue: Duration::from_millis(40),
+};
 
 fn run(
     config: &ReceiverConfig,
@@ -286,8 +302,8 @@ fn run(
         fixed_buffer: config
             .fixed_buffer_ms
             .map(|ms| Duration::from_millis(ms as u64)),
-        min_buffer: PHONE_MIN_BUFFER,
-        max_buffer: PHONE_MAX_BUFFER,
+        media: PHONE_MEDIA,
+        live: PHONE_LIVE,
         ..ReceiverOptions::default()
     };
     let cfg = StreamConfig::default();
@@ -367,8 +383,8 @@ fn convert(e: Event) -> Option<ReceiverEvent> {
         Event::SenderStopped => ReceiverEvent::SenderStopped,
         Event::Status(s) => ReceiverEvent::Status { status: s.into() },
         Event::Warning(message) => ReceiverEvent::Warning { message },
-        // Details the app does not show.
-        Event::CodecChanged(_) | Event::FrameSize { .. } => return None,
+        // Details the app does not show (the mode is in the status).
+        Event::CodecChanged(_) | Event::FrameSize { .. } | Event::Mode(_) => return None,
     })
 }
 

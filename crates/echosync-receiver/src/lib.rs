@@ -16,6 +16,7 @@ use echosync_net::{
     advertise, listen, local_ip, pairing_link, Fingerprint, Identity, Invite, ListenOptions,
     ListenerEvent, Session, TrustStore, DEFAULT_PORT,
 };
+pub use echosync_proto::PlaybackMode;
 use echosync_proto::{seq_diff, AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,14 +39,13 @@ pub struct ReceiverOptions {
     pub pair: bool,
     /// A fixed jitter buffer target instead of following measured jitter.
     pub fixed_buffer: Option<Duration>,
-    pub min_buffer: Duration,
-    pub max_buffer: Duration,
+    /// Buffering for each [`PlaybackMode`] the sender may ask for (media
+    /// when it says nothing).
+    pub media: BufferLimits,
+    pub live: BufferLimits,
     /// Drift correction (slight resampling). Off keeps raw streams
     /// bit-exact, at the cost of an eventual buffer reset when clocks drift.
     pub drift: bool,
-    /// Audio kept queued in front of the device: absorbs scheduling hiccups
-    /// of the receive loop. Adds directly to latency.
-    pub queue: Duration,
     /// Stop after this long (`None`: until [`Controls::stop`]).
     pub duration: Option<Duration>,
 }
@@ -59,12 +59,44 @@ impl Default for ReceiverOptions {
             allow_any_address: false,
             pair: false,
             fixed_buffer: None,
-            min_buffer: Duration::from_millis(20),
-            max_buffer: Duration::from_millis(200),
+            media: BufferLimits::DESKTOP,
+            live: BufferLimits::DESKTOP,
             drift: true,
-            queue: Duration::from_millis(20),
             duration: None,
         }
+    }
+}
+
+impl ReceiverOptions {
+    pub fn limits(&self, mode: PlaybackMode) -> BufferLimits {
+        match mode {
+            PlaybackMode::Media => self.media,
+            PlaybackMode::Live => self.live,
+        }
+    }
+}
+
+/// How much one playback mode may buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferLimits {
+    /// Range of the adaptive jitter buffer target.
+    pub min: Duration,
+    pub max: Duration,
+    /// Audio kept queued in front of the device: absorbs scheduling hiccups
+    /// of the receive loop. Adds directly to latency.
+    pub queue: Duration,
+}
+
+impl BufferLimits {
+    /// A computer on a LAN: no reason to buffer more for media.
+    pub const DESKTOP: BufferLimits = BufferLimits {
+        min: Duration::from_millis(20),
+        max: Duration::from_millis(200),
+        queue: Duration::from_millis(20),
+    };
+
+    fn clamp(&self, target: Duration) -> Duration {
+        target.clamp(self.min, self.max)
     }
 }
 
@@ -138,6 +170,7 @@ pub struct Status {
     /// Drift correction (positive: playing fast); 0 when disabled.
     pub drift_ppm: f64,
     pub rtt_ms: f64,
+    pub mode: PlaybackMode,
 }
 
 /// Something the user may want to know about.
@@ -194,6 +227,8 @@ pub enum Event {
         buffer_frames: usize,
     },
     SenderStopped,
+    /// The sender asked for this playback mode (media is assumed until then).
+    Mode(PlaybackMode),
     Status(Status),
     /// Something odd but survivable (bad packet, decode error).
     Warning(String),
@@ -211,8 +246,20 @@ pub fn run(
     controls: &Controls,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<()> {
+    for (name, l) in [("media", opts.media), ("live", opts.live)] {
+        if l.min > l.max {
+            return Err(format!(
+                "{name} buffer: minimum {} ms is above maximum {} ms",
+                l.min.as_millis(),
+                l.max.as_millis()
+            )
+            .into());
+        }
+    }
     let cfg = StreamConfig::default();
-    let queue_target = opts.queue;
+    let mut mode = PlaybackMode::Media;
+    let mut limits = opts.limits(mode);
+    let mut queue_target = limits.queue;
 
     let listener = listen(
         identity,
@@ -250,7 +297,7 @@ pub fn run(
         on_event(pairing_event(pin, false));
     }
 
-    let initial_target = opts.fixed_buffer.unwrap_or(Duration::from_millis(40));
+    let initial_target = opts.fixed_buffer.unwrap_or(limits.clamp(INITIAL_TARGET));
     let mut stream = Stream::new(&cfg, initial_target, queue_target)?;
     let mut session: Option<Session> = None;
     let mut resampler = Resampler::new(cfg.channels);
@@ -294,8 +341,15 @@ pub fn run(
                         fingerprint: p.fingerprint,
                         replaced,
                     });
-                    // A new sender is a new stream: new clock, new timeline.
-                    stream = Stream::new(&cfg, stream.buffer_target, queue_target)?;
+                    // A new sender is a new stream: new clock, new timeline,
+                    // media until it says otherwise.
+                    mode = PlaybackMode::Media;
+                    limits = opts.limits(mode);
+                    queue_target = limits.queue;
+                    let target = opts
+                        .fixed_buffer
+                        .unwrap_or(limits.clamp(stream.buffer_target));
+                    stream = Stream::new(&cfg, target, queue_target)?;
                     last_packet = None;
                 }
                 ListenerEvent::Paired { name, fingerprint } => {
@@ -343,6 +397,28 @@ pub fn run(
                         bitrate,
                     }),
                     Control::Stop => on_event(Event::SenderStopped),
+                    Control::Mode(m) if m != mode => {
+                        mode = m;
+                        limits = opts.limits(m);
+                        queue_target = limits.queue;
+                        if opts.fixed_buffer.is_none() {
+                            let t = limits.clamp(stream.buffer_target);
+                            if !stream.playing {
+                                // Not started yet: buffer up to the new
+                                // floor before playing at all.
+                                stream.buffer_target = t;
+                                stream
+                                    .jitter
+                                    .set_target(target_frames(&cfg, stream.frame_len, t));
+                            } else if t > stream.buffer_target {
+                                // Reached by stretching (below), not by
+                                // drift correction's 2 ms per second.
+                                stream.raised = Some(Instant::now());
+                            }
+                        }
+                        stream.drift.set_target(stream.buffer_target + queue_target);
+                        on_event(Event::Mode(m));
+                    }
                     _ => {}
                 }
             }
@@ -352,8 +428,8 @@ pub fn run(
         if opts.fixed_buffer.is_none() {
             let t = stream.estimator.target(
                 frame_duration(&cfg, stream.frame_len),
-                opts.min_buffer,
-                opts.max_buffer,
+                limits.min,
+                limits.max,
             );
             if t.abs_diff(stream.buffer_target) > Duration::from_millis(2) {
                 stream.buffer_target = t;
@@ -400,9 +476,9 @@ pub fn run(
             // by 50 ms is reached in a quarter second, where drift correction
             // alone would play slow for 25 s.
             if short
-                && stream.last_underrun.is_some_and(|t| {
+                && (stream.last_underrun.is_some_and(|t| {
                     (STRETCH_SETTLE..STRETCH_AFTER_UNDERRUN).contains(&t.elapsed())
-                })
+                }) || stream.raised.is_some_and(|t| t.elapsed() < STRETCH_AFTER_RAISE))
                 && stream.playing
                 && stream.jitter.depth() > 0
                 // The smoothed level lags by a second: after a delay spike,
@@ -417,6 +493,30 @@ pub fn run(
                 stream.stretched += 1;
                 stream.last_stretch = Instant::now();
                 short = is_short(&stream.drift);
+                write_frame(
+                    &pcm,
+                    &mut resampler,
+                    &mut resampled,
+                    out,
+                    &stream.drift,
+                    opts.drift,
+                    &mut peak,
+                )?;
+                continue;
+            }
+            // Just switched to a mode that buffers more, and the jitter
+            // buffer ran out (the larger device queue took it): hold the
+            // timeline with a concealed frame. The same as a held underrun,
+            // but it is the switch, not the network.
+            if stream.playing
+                && stream.jitter.depth() == 0
+                && stream
+                    .raised
+                    .is_some_and(|t| t.elapsed() < STRETCH_AFTER_RAISE)
+            {
+                stream.codec.conceal(stream.frame_len, &mut pcm)?;
+                stream.drift.add_level(frame);
+                stream.stretched += 1;
                 write_frame(
                     &pcm,
                     &mut resampler,
@@ -542,6 +642,7 @@ pub fn run(
                     spike_ms: stream.estimator.delay_peak().as_secs_f64() * 1e3,
                     drift_ppm,
                     rtt_ms: sess.rtt().as_secs_f64() * 1e3,
+                    mode,
                 }));
                 sess.send_control(Control::Report(ReceiverReport {
                     highest_sequence: stream.highest_seq.unwrap_or(0),
@@ -585,7 +686,12 @@ const REFUSAL_QUIET: Duration = Duration::from_secs(30);
 const TRIM_MARGIN: Duration = Duration::from_millis(30);
 /// Shortest gap between two frames inserted to stretch the buffer.
 const STRETCH_INTERVAL: Duration = Duration::from_millis(50);
-/// Stretching only follows an underrun: a target that rose with no audio
+/// Where a stream starts before jitter has been measured.
+const INITIAL_TARGET: Duration = Duration::from_millis(40);
+/// A switch to a mode that buffers more is reached by stretching for this
+/// long (30 frames of 10 ms take 1.5 s at one per STRETCH_INTERVAL).
+const STRETCH_AFTER_RAISE: Duration = Duration::from_secs(3);
+/// Stretching otherwise only follows an underrun: a target that rose with no audio
 /// running out is left to drift correction, which is inaudible.
 const STRETCH_AFTER_UNDERRUN: Duration = Duration::from_secs(2);
 /// Nor right after one: in a delay spike, holding the timeline already adds
@@ -615,6 +721,8 @@ struct Stream {
     trimmed: u64,
     last_trim: Instant,
     last_underrun: Option<Instant>,
+    /// When a mode change raised the target (stretching may follow).
+    raised: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +759,7 @@ impl Stream {
             trimmed: 0,
             last_trim: Instant::now(),
             last_underrun: None,
+            raised: None,
         })
     }
 

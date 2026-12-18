@@ -9,13 +9,14 @@
 //!   echosync receive [--bind 0.0.0.0:47000] [--name NAME] [--pair] [--no-mdns]
 //!                    [--allow-any-address] [--buffer-ms auto|N] [--queue-ms 20]
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
+//!                    [--media-min-buffer-ms N] [--media-max-buffer-ms N] [--media-queue-ms N]
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
 //!                    [--invite echosync://pair?…]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
 //!                 [--source system|tone|file:WAV] [--device NAME]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
-//!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr]
+//!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME]
@@ -54,14 +55,15 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage:\n  echosync receive [--bind ADDR] [--name NAME] [--pair] [--no-mdns] \
                  [--allow-any-address] [--buffer-ms auto|N] [--min-buffer-ms N] \
-                 [--max-buffer-ms N] [--no-drift] [--queue-ms N] \
+                 [--max-buffer-ms N] [--no-drift] [--queue-ms N] [--media-min-buffer-ms N] \
+                 [--media-max-buffer-ms N] [--media-queue-ms N] \
                  [--output system|none|wav:FILE] [--device NAME] [--seconds N] \
                  [--invite LINK]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
                  [--source system|tone|file:WAV] [--device NAME] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
-                 [--seconds N] [--freq HZ] [--loss P] [--qr]\n  \
+                 [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME]\n  \
@@ -225,6 +227,9 @@ fn send(args: &[String]) -> Result<()> {
         expected_loss_pct: opt(args, "--expected-loss", 0)?,
     };
     let min_bitrate = opt::<u32>(args, "--min-bitrate", 64)? * 1000;
+    // Media (music, video a player can sync) or live (games, calls): how
+    // much the receiver may buffer.
+    let mode: echosync_proto::PlaybackMode = opt(args, "--mode", "media".to_string())?.parse()?;
     // Uncompressed frames use short durations so each one fits in a single
     // QUIC datagram (QUIC never fragments: larger ones cannot be sent).
     let (codec_kind, default_frame_ms, sample_bytes) = match codec_name.as_str() {
@@ -366,10 +371,12 @@ fn send(args: &[String]) -> Result<()> {
                 0
             },
         });
+        session.send_control(Control::Mode(mode));
         println!(
-            "streaming: {:?}, {} ms frames{}",
+            "streaming: {:?}, {} ms frames, {} mode{}",
             codec.kind(),
             cfg.frame_ms,
+            mode.as_str(),
             if codec_kind == Codec::Opus {
                 format!(", {} kbps target", settings.bitrate / 1000)
             } else {
@@ -586,7 +593,7 @@ fn capture(args: &[String]) -> Result<()> {
 }
 
 fn receive(args: &[String]) -> Result<()> {
-    use echosync_receiver::{Controls, Event, ReceiverOptions};
+    use echosync_receiver::{BufferLimits, Controls, Event, ReceiverOptions};
     let bind: std::net::SocketAddr =
         opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
     // Jitter buffer: "auto" follows measured network jitter within
@@ -599,6 +606,24 @@ fn receive(args: &[String]) -> Result<()> {
     let output: String = opt(args, "--output", "system".to_string())?;
     let device: String = opt(args, "--device", String::new())?;
     let queue_ms: u64 = opt(args, "--queue-ms", 20)?;
+    // The same for both modes unless the media ones are given: on a LAN
+    // there is nothing to cover (the phone app buffers more for media).
+    let live = BufferLimits {
+        min: Duration::from_millis(opt(args, "--min-buffer-ms", 20)?),
+        max: Duration::from_millis(opt(args, "--max-buffer-ms", 200)?),
+        queue: Duration::from_millis(queue_ms),
+    };
+    let media_min = opt(args, "--media-min-buffer-ms", live.min.as_millis() as u64)?;
+    let media = BufferLimits {
+        min: Duration::from_millis(media_min),
+        // A higher media floor lifts the default cap with it.
+        max: Duration::from_millis(opt(
+            args,
+            "--media-max-buffer-ms",
+            (live.max.as_millis() as u64).max(media_min),
+        )?),
+        queue: Duration::from_millis(opt(args, "--media-queue-ms", queue_ms)?),
+    };
     // 0 = until Ctrl-C.
     let seconds: f32 = opt(args, "--seconds", 0.0)?;
     let opts = ReceiverOptions {
@@ -608,10 +633,9 @@ fn receive(args: &[String]) -> Result<()> {
         allow_any_address: flag(args, "--allow-any-address"),
         pair: flag(args, "--pair"),
         fixed_buffer,
-        min_buffer: Duration::from_millis(opt(args, "--min-buffer-ms", 20)?),
-        max_buffer: Duration::from_millis(opt(args, "--max-buffer-ms", 200)?),
+        media,
+        live,
         drift: !flag(args, "--no-drift"),
-        queue: Duration::from_millis(queue_ms),
         duration: (seconds > 0.0).then(|| Duration::from_secs_f32(seconds)),
     };
     if !opts.allow_any_address && !bind.ip().is_unspecified() && !is_local_address(bind.ip()) {
@@ -705,6 +729,16 @@ fn receive(args: &[String]) -> Result<()> {
             println!("frame size: {ms:.1} ms, jitter buffer {buffer_frames} frames")
         }
         Event::SenderStopped => println!("sender stopped the stream"),
+        Event::Mode(m) => {
+            let l = opts.limits(m);
+            println!(
+                "mode: {} (buffer {}-{} ms, device queue {} ms)",
+                m.as_str(),
+                l.min.as_millis(),
+                l.max.as_millis(),
+                l.queue.as_millis()
+            )
+        }
         Event::Status(s) => println!(
             "rx={} ({:.0}kbps) played={} concealed={} underrun={} stretched={} trimmed={} rebuffer={} \
              late={} dup={} resets={} depth={} bad={} \

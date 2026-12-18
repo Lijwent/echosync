@@ -7,8 +7,9 @@ use crate::{ProtoError, StreamConfig};
 use serde::{Deserialize, Serialize};
 
 /// Version of the control protocol, exchanged in [`Control::Hello`].
-/// v2: [`ReceiverReport`] gained underrun counters.
-pub const CONTROL_VERSION: u16 = 2;
+/// v2: [`ReceiverReport`] gained underrun counters and stall timers.
+/// v3: [`Control::Mode`].
+pub const CONTROL_VERSION: u16 = 3;
 
 /// Largest control frame accepted. Real messages are well under 1 KB.
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
@@ -21,8 +22,8 @@ pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 ///    Pairing: receiver → `PairChallenge`, sender → `PairConfirm`,
 ///    receiver → `PairConfirm`, then `Welcome`.
 ///    Refused: receiver → `Reject`, then closes the connection.
-/// 3. sender → `StreamConfig`, then audio datagrams; the receiver sends a
-///    `Report` about once a second.
+/// 3. sender → `StreamConfig` and `Mode`, then audio datagrams; the receiver
+///    sends a `Report` about once a second. `Mode` may come again later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Control {
     Hello {
@@ -63,6 +64,42 @@ pub enum Control {
     Scanned {
         name: String,
     },
+    /// Sender → receiver: what the audio is for, which sets how much the
+    /// receiver buffers. Without one, a receiver assumes `Media`.
+    Mode(PlaybackMode),
+}
+
+/// What the stream is for (ARCHITECTURE §8, M5 latency reporting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlaybackMode {
+    /// Music, films, video: anything a player can keep in sync by holding
+    /// the picture back. Latency matters little, dropouts do: buffer
+    /// generously (a phone's Wi-Fi dozing with its screen off is covered).
+    #[default]
+    Media,
+    /// Games, calls, desktop sounds: nothing can wait for the audio. Buffer
+    /// as little as possible and accept a short dropout now and then.
+    Live,
+}
+
+impl PlaybackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaybackMode::Media => "media",
+            PlaybackMode::Live => "live",
+        }
+    }
+}
+
+impl std::str::FromStr for PlaybackMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "media" => Ok(PlaybackMode::Media),
+            "live" => Ok(PlaybackMode::Live),
+            _ => Err(format!("unknown mode {s:?} (media or live)")),
+        }
+    }
 }
 
 /// Why a receiver refused a connection.
@@ -232,6 +269,7 @@ mod tests {
                 max_loop_ms: 3,
             }),
             Control::Stop,
+            Control::Mode(PlaybackMode::Live),
         ]
     }
 

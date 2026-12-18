@@ -74,9 +74,11 @@ impl JitterBuffer {
 
     /// Changes the depth to buffer before playout, e.g. when the sender's
     /// frame duration changes. Takes effect the next time playout (re)starts.
+    /// A lower target never makes what is already buffered "far ahead": the
+    /// caller trims the excess gradually instead of losing it all at once.
     pub fn set_target(&mut self, target_frames: usize) {
         self.target_frames = target_frames.max(1);
-        self.max_frames = self.target_frames * 4 + 8;
+        self.max_frames = (self.target_frames * 4 + 8).max(self.packets.len() * 2 + 8);
     }
 
     /// What an underrun does to the timeline. Normally it moves on: the
@@ -211,6 +213,19 @@ mod tests {
 
     fn seqs(jb: &mut JitterBuffer, n: usize) -> Vec<Playout> {
         (0..n).map(|_| jb.pop()).collect()
+    }
+
+    #[test]
+    fn lowering_the_target_keeps_what_is_buffered() {
+        let mut jb = JitterBuffer::new(60);
+        for seq in 0..60 {
+            jb.push(seq, vec![0]);
+        }
+        assert!(matches!(jb.pop(), Playout::Frame { sequence: 0, .. }));
+        jb.set_target(4);
+        jb.push(60, vec![0]);
+        assert_eq!(jb.depth(), 60, "no resync on the next packet");
+        assert_eq!(jb.stats().resets, 0);
     }
 
     #[test]

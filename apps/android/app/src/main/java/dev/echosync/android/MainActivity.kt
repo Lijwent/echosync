@@ -265,7 +265,7 @@ private fun StatsCard(s: dev.echosync.ffi.ReceiverStatus) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Stream", style = MaterialTheme.typography.titleMedium)
-            Stat("Buffer", "${s.levelMs} / ${s.targetMs} ms")
+            Stat("Buffer", "${s.levelMs} / ${s.targetMs} ms (${s.mode})")
             Stat("Jitter", "%.1f ms, peak %.0f ms".format(s.jitterMs, s.spikeMs))
             Stat("Clock drift", "%+.0f ppm".format(s.driftPpm))
             Stat("Round trip", "%.1f ms".format(s.rttMs))
