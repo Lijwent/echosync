@@ -1,12 +1,14 @@
-//! Playback modes over loopback: a real receiver loop, a sender built from
-//! the transport, and the mode switched mid-stream.
+//! A real receiver loop over loopback, fed by a sender built from the
+//! transport: playback modes switched mid-stream, and holes in the arrivals
+//! like a phone's dozing Wi-Fi.
 
 use echosync_audio::{open_null_playback, PlaybackConfig};
-use echosync_net::{audio_send_buffer, connect, ConnectOptions, Identity, TrustStore};
+use echosync_net::{audio_send_buffer, connect, ConnectOptions, Identity, Session, TrustStore};
 use echosync_proto::{AudioHeader, Codec, Control, PlaybackMode};
 use echosync_receiver::{run, BufferLimits, Controls, Event, ReceiverOptions, Status};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const FRAME_MS: u64 = 5;
@@ -17,104 +19,144 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-#[test]
-fn switching_modes_moves_the_buffer_quickly() {
-    let controls = Arc::new(Controls::new());
-    let (tx, rx) = mpsc::channel::<Event>();
-    let c = controls.clone();
-    let receiver = std::thread::spawn(move || {
-        let opts = ReceiverOptions {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            name: "mode test".into(),
-            mdns: false,
-            pair: true,
-            media: BufferLimits {
-                min: ms(300),
-                max: ms(400),
-                queue: ms(40),
-            },
-            live: BufferLimits {
-                min: ms(20),
-                max: ms(200),
-                queue: ms(20),
-            },
-            ..ReceiverOptions::default()
-        };
-        let mut out = open_null_playback(PlaybackConfig {
-            sample_rate: 48_000,
-            channels: 2,
-            ..PlaybackConfig::default()
-        })
-        .unwrap();
-        let id = Identity::generate().unwrap();
-        run(
-            &opts,
-            &id,
-            TrustStore::in_memory(),
-            &mut out,
-            &c,
-            &mut |e| {
-                let _ = tx.send(e);
+/// A receiver on loopback and a paired sender session to it.
+struct Harness {
+    controls: Arc<Controls>,
+    receiver: Option<JoinHandle<()>>,
+    events: mpsc::Receiver<Event>,
+    session: Session,
+    seq: u32,
+    start: Instant,
+}
+
+impl Harness {
+    fn start(media: BufferLimits, live: BufferLimits) -> Self {
+        let controls = Arc::new(Controls::new());
+        let (tx, events) = mpsc::channel::<Event>();
+        let c = controls.clone();
+        let receiver = std::thread::spawn(move || {
+            let opts = ReceiverOptions {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                name: "test receiver".into(),
+                mdns: false,
+                pair: true,
+                media,
+                live,
+                ..ReceiverOptions::default()
+            };
+            let mut out = open_null_playback(PlaybackConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                ..PlaybackConfig::default()
+            })
+            .unwrap();
+            let id = Identity::generate().unwrap();
+            run(
+                &opts,
+                &id,
+                TrustStore::in_memory(),
+                &mut out,
+                &c,
+                &mut |e| {
+                    let _ = tx.send(e);
+                },
+            )
+            .unwrap();
+        });
+
+        // Address and PIN from the receiver's events.
+        let (mut addr, mut pin) = (None, None);
+        while addr.is_none() || pin.is_none() {
+            match events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("receiver events")
+            {
+                Event::Listening { addr: a, .. } => addr = Some(a),
+                Event::PairingOpen { pin: p, .. } => pin = Some(p),
+                _ => {}
+            }
+        }
+        let session = connect(
+            &Identity::generate().unwrap(),
+            &mut TrustStore::in_memory(),
+            addr.unwrap(),
+            &ConnectOptions {
+                name: "test sender".into(),
+                pin,
+                expected: None,
+                probe: false,
+                timeout: Duration::from_secs(5),
+                send_buffer: audio_send_buffer(1_536_000, ms(FRAME_MS)),
             },
         )
         .unwrap();
-    });
-
-    // Address and PIN from the receiver's events.
-    let (mut addr, mut pin) = (None, None);
-    while addr.is_none() || pin.is_none() {
-        match rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("receiver events")
-        {
-            Event::Listening { addr: a, .. } => addr = Some(a),
-            Event::PairingOpen { pin: p, .. } => pin = Some(p),
-            _ => {}
+        Self {
+            controls,
+            receiver: Some(receiver),
+            events,
+            session,
+            seq: 0,
+            start: Instant::now(),
         }
     }
-    let sid = Identity::generate().unwrap();
-    let session = connect(
-        &sid,
-        &mut TrustStore::in_memory(),
-        addr.unwrap(),
-        &ConnectOptions {
-            name: "mode sender".into(),
-            pin,
-            expected: None,
-            probe: false,
-            timeout: Duration::from_secs(5),
-            send_buffer: audio_send_buffer(1_536_000, ms(FRAME_MS)),
-        },
-    )
-    .unwrap();
-    session.send_control(Control::Mode(PlaybackMode::Live));
 
-    // Paced PCM frames (silence) for `secs`, returning the receiver's status
-    // reports meanwhile.
-    let payload = vec![0u8; FRAME_SAMPLES * 2 * 2];
-    let mut seq = 0u32;
-    let start = Instant::now();
-    let mut stream_for = |secs: u64| -> Vec<Status> {
-        let end = Instant::now() + Duration::from_secs(secs);
+    /// Paced PCM frames (silence) for `secs`; returns the receiver's status
+    /// reports meanwhile. Frames due during a pause go out in a burst after
+    /// it, like packets an access point held while the phone dozed.
+    fn stream_for(&mut self, secs: f64) -> Vec<Status> {
+        let payload = vec![0u8; FRAME_SAMPLES * 2 * 2];
+        let end = Instant::now() + Duration::from_secs_f64(secs);
         let mut got = Vec::new();
         while Instant::now() < end {
-            let due = start + ms(FRAME_MS) * seq;
+            let due = self.start + ms(FRAME_MS) * self.seq;
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
-            let h = AudioHeader::new(Codec::PcmS16, 1, seq, seq as u64 * FRAME_SAMPLES as u64);
-            session.send_audio(&h.encode_packet(&payload)).unwrap();
-            seq += 1;
-            while let Ok(e) = rx.try_recv() {
+            let ts = self.seq as u64 * FRAME_SAMPLES as u64;
+            let h = AudioHeader::new(Codec::PcmS16, 1, self.seq, ts);
+            self.session.send_audio(&h.encode_packet(&payload)).unwrap();
+            self.seq += 1;
+            while let Ok(e) = self.events.try_recv() {
                 if let Event::Status(s) = e {
                     got.push(s);
                 }
             }
         }
         got
-    };
+    }
 
-    let live = stream_for(4);
+    /// Nothing sent for `pause`; the frames due meanwhile follow at once.
+    fn hole(&mut self, pause: Duration) {
+        std::thread::sleep(pause);
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.controls.stop();
+        if let Some(r) = self.receiver.take() {
+            let _ = r.join();
+        }
+    }
+}
+
+const LIVE: BufferLimits = BufferLimits {
+    min: Duration::from_millis(20),
+    max: Duration::from_millis(200),
+    queue: Duration::from_millis(20),
+};
+const MEDIA: BufferLimits = BufferLimits {
+    min: Duration::from_millis(300),
+    max: Duration::from_millis(400),
+    queue: Duration::from_millis(40),
+};
+
+#[test]
+fn switching_modes_moves_the_buffer_quickly() {
+    let mut h = Harness::start(MEDIA, LIVE);
+    h.session.send_control(Control::Mode(PlaybackMode::Live));
+
+    let live = h.stream_for(4.0);
     let last = live.last().expect("status reports");
     assert_eq!(last.mode, PlaybackMode::Live);
     assert!(last.target_ms <= 60, "live target {} ms", last.target_ms);
@@ -122,8 +164,8 @@ fn switching_modes_moves_the_buffer_quickly() {
 
     // Media: up to the 300 ms floor within a few seconds (stretching), not
     // the ~2 min drift correction alone would take.
-    session.send_control(Control::Mode(PlaybackMode::Media));
-    let media = stream_for(5);
+    h.session.send_control(Control::Mode(PlaybackMode::Media));
+    let media = h.stream_for(5.0);
     let last = media.last().unwrap();
     assert_eq!(last.mode, PlaybackMode::Media);
     assert!(last.target_ms >= 300, "media target {} ms", last.target_ms);
@@ -139,8 +181,8 @@ fn switching_modes_moves_the_buffer_quickly() {
     );
 
     // Back to live: the extra audio is trimmed within a few seconds.
-    session.send_control(Control::Mode(PlaybackMode::Live));
-    let live = stream_for(5);
+    h.session.send_control(Control::Mode(PlaybackMode::Live));
+    let live = h.stream_for(5.0);
     let last = live.last().unwrap();
     assert!(
         last.level_ms <= 100,
@@ -148,7 +190,32 @@ fn switching_modes_moves_the_buffer_quickly() {
         last.level_ms
     );
     assert!(last.trimmed > 0);
+}
 
-    controls.stop();
-    receiver.join().unwrap();
+#[test]
+fn a_hole_in_the_arrivals_is_not_clock_drift() {
+    let mut h = Harness::start(MEDIA, LIVE);
+    // Media (the default): fill to the 300 ms floor and settle.
+    let before = h.stream_for(6.0);
+    let settled = before.last().expect("status reports");
+    assert!(settled.level_ms >= 280, "level {} ms", settled.level_ms);
+    let underruns = settled.underruns;
+
+    // A dozing phone: nothing for 250 ms, then the held packets at once.
+    // The buffer covers it; drift control must not swing to its limit
+    // (it did: the dip in the level looked like a slow sender clock).
+    h.hole(ms(250));
+    let after = h.stream_for(4.0);
+    let worst = after.iter().map(|s| s.drift_ppm.abs()).fold(0.0, f64::max);
+    assert!(worst < 500.0, "drift swung to {worst:.0} ppm after a hole");
+    let last = after.last().unwrap();
+    assert_eq!(
+        last.underruns, underruns,
+        "the 300 ms buffer covers a 250 ms hole"
+    );
+    assert!(
+        last.level_ms >= 270,
+        "level {} ms after the hole",
+        last.level_ms
+    );
 }

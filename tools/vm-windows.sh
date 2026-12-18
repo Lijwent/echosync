@@ -3,11 +3,13 @@
 #
 #   tools/vm-windows.sh provision [--check]   bring the VM to its declared state
 #   tools/vm-windows.sh sync                  send the working tree (incl. uncommitted
-#                                             and untracked files) to C:\dev\echosync
+#                                             and untracked files) to C:\dev\echosync-sync
+#                                             (overwritten; C:\dev\echosync is a normal
+#                                             clone for development on the VM, untouched)
 #   tools/vm-windows.sh build [cargo args]    sync, then cargo build there
 #                                             (default: --release -p echosync-cli)
 #   tools/vm-windows.sh test [cargo args]     sync, then cargo test there
-#   tools/vm-windows.sh ssh [command]         run a command in C:\dev\echosync
+#   tools/vm-windows.sh ssh [command]         run a command in C:\dev\echosync-sync
 #
 # VM: ssh host alias in $VM (default vm-test-windows).
 set -euo pipefail
@@ -15,7 +17,7 @@ set -euo pipefail
 VM=${VM:-vm-test-windows}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REMOTE_ROOT='C:\dev'
-REMOTE_REPO='C:\dev\echosync'
+REMOTE_REPO='C:\dev\echosync-sync'
 
 quiet_ssh() { ssh -o LogLevel=ERROR "$VM" "$@"; }
 
@@ -76,5 +78,5 @@ case $cmd in
         quiet_ssh "cd /d $REMOTE_REPO && cargo test $*"
         ;;
     ssh) quiet_ssh "cd /d $REMOTE_REPO && $*" ;;
-    *) sed -n '2,13p' "$0"; exit 1 ;;
+    *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

@@ -12,19 +12,25 @@
 
   Steps:
     1. Packages and Visual Studio components (configuration.winget).
-    2. Rust: stable MSVC toolchain, rustfmt/clippy.
+    2. Rust: stable MSVC toolchain, rustfmt/clippy, the Tauri CLI (M5).
     3. WebView2 runtime present (built into Windows 11; Tauri app, M5).
     4. OpenSSH server running at boot, administrator key in place.
-    5. Firewall: inbound UDP for echosync.exe wherever the tests run it.
+    5. Firewall: inbound UDP for the echosync binaries wherever they are built.
     6. Power: never sleep on AC (an asleep VM drops tests and SSH).
-    7. Work folders: C:\dev\echosync (source, from bundles), C:\dev\infra.
+    7. Work folders: C:\dev\echosync (a clone of the repository, for
+       development on the VM), C:\dev\echosync-sync (what
+       tools/vm-windows.sh sends, overwritten at each sync), C:\dev\infra.
 #>
 param(
     [switch]$Check,
     # Public keys allowed to log in (administrator account). Empty: keep the
     # existing file as is.
     [string[]]$AuthorizedKeys = @(),
-    [string]$WorkRoot = 'C:\dev'
+    [string]$WorkRoot = 'C:\dev',
+    # Cloned into $WorkRoot\echosync when missing (never updated afterwards:
+    # that checkout belongs to whoever develops on the VM).
+    [string]$RepoUrl = 'https://github.com/Lijwent/echosync.git',
+    [string]$Branch = 'm5-desktop'
 )
 $ErrorActionPreference = 'Stop'
 $drift = 0
@@ -71,6 +77,13 @@ Step 'rustfmt and clippy' {
     ($c -match '^rustfmt') -and ($c -match '^clippy')
 } {
     rustup component add rustfmt clippy
+}
+Step 'Tauri CLI 2 (cargo tauri)' {
+    (& cargo tauri --version 2>$null) -match '^tauri-cli 2\.'
+} {
+    # A few minutes: it is compiled.
+    cargo install tauri-cli --version '^2' --locked
+    if ($LASTEXITCODE -ne 0) { throw "cargo install tauri-cli failed ($LASTEXITCODE)" }
 }
 
 # 3. WebView2 ---------------------------------------------------------------
@@ -131,11 +144,16 @@ Step 'administrator key file readable only by Administrators and SYSTEM' {
 # 5. Firewall for echosync --------------------------------------------------
 # Inbound UDP for the binary (QUIC on 47000 by default, mDNS on 5353, the
 # random port a sender's code listens on). Program rules: nothing else opens.
-$programs = @(
-    (Join-Path $HOME 'echosync.exe'),                              # copied builds
-    (Join-Path $WorkRoot 'echosync\target\release\echosync.exe'),  # VM builds
-    (Join-Path $WorkRoot 'echosync\target\debug\echosync.exe')
-)
+# The CLI and the desktop app (M5: apps/desktop, binary echosync-desktop;
+# add its name here if it ends up different), in both checkouts.
+$programs = @((Join-Path $HOME 'echosync.exe'))                    # copied builds
+foreach ($checkout in @('echosync', 'echosync-sync')) {
+    foreach ($buildProfile in @('release', 'debug')) {
+        foreach ($exe in @('echosync.exe', 'echosync-desktop.exe')) {
+            $programs += Join-Path $WorkRoot "$checkout\target\$buildProfile\$exe"
+        }
+    }
+}
 foreach ($p in $programs) {
     $name = 'echosync-' + ([BitConverter]::ToString(
         [Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($p.ToLower()))
@@ -165,11 +183,18 @@ Step 'never sleep on AC' {
 foreach ($d in @($WorkRoot, (Join-Path $WorkRoot 'infra'))) {
     Step "folder $d" { Test-Path $d } { New-Item -ItemType Directory -Path $d | Out-Null }
 }
-$repo = Join-Path $WorkRoot 'echosync'
-Step "git repository $repo (receives bundles from tools/vm-windows.sh)" {
-    Test-Path (Join-Path $repo '.git')
+$sync = Join-Path $WorkRoot 'echosync-sync'
+Step "git repository $sync (receives bundles from tools/vm-windows.sh)" {
+    Test-Path (Join-Path $sync '.git')
 } {
-    git init -q $repo
+    git init -q $sync
+}
+$clone = Join-Path $WorkRoot 'echosync'
+Step "clone of $RepoUrl in $clone" {
+    Test-Path (Join-Path $clone '.git')
+} {
+    git clone -q -b $Branch $RepoUrl $clone
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
 }
 
 # Information only ----------------------------------------------------------

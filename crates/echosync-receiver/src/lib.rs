@@ -443,9 +443,17 @@ pub fn run(
         let now = Instant::now();
         let level =
             frame_duration(&cfg, stream.frame_len) * stream.jitter.depth() as u32 + out.queued();
+        // A hole in the arrivals (a phone's Wi-Fi dozing, a stall) empties
+        // the buffer for a moment, then the late packets land in a burst.
+        // That is delay, not clock drift: the controller sits it out, and a
+        // little after, instead of swinging to its limit and back.
+        let in_hole = stream.last_arrival.elapsed() > HOLE;
+        if in_hole {
+            stream.drift_resumes = now + HOLE_SETTLE;
+        }
         // Tracked with drift correction off too (its ratio is then unused):
         // the smoothed level decides how underruns are handled below.
-        if stream.playing {
+        if stream.playing && now >= stream.drift_resumes {
             stream.drift.update(level, now - last_tick);
         }
         // Short of target by more than half a frame (the jitter target rose
@@ -456,7 +464,9 @@ pub fn run(
         let frame = frame_duration(&cfg, stream.frame_len);
         let is_short = |d: &DriftController| d.level() + frame / 2 < d.target();
         let mut short = is_short(&stream.drift);
-        stream.jitter.set_hold_on_underrun(short);
+        // In a hole the smoothed level is frozen, so it cannot say "short":
+        // hold the timeline anyway, the late packets are coming.
+        stream.jitter.set_hold_on_underrun(short || in_hole);
         let queued_now = out.queued();
         if queued_now + Duration::from_micros(500) < queue_after_pull {
             let drop = (queue_after_pull - queued_now).as_secs_f64();
@@ -686,6 +696,11 @@ const REFUSAL_QUIET: Duration = Duration::from_secs(30);
 const TRIM_MARGIN: Duration = Duration::from_millis(30);
 /// Shortest gap between two frames inserted to stretch the buffer.
 const STRETCH_INTERVAL: Duration = Duration::from_millis(50);
+/// No packet for this long is a hole in the arrivals, not jitter (normal
+/// gaps on Wi-Fi stay under ~70 ms; a dozing phone's are ~210 ms).
+const HOLE: Duration = Duration::from_millis(80);
+/// Drift control resumes this long after a hole, once the late burst landed.
+const HOLE_SETTLE: Duration = Duration::from_millis(300);
 /// Where a stream starts before jitter has been measured.
 const INITIAL_TARGET: Duration = Duration::from_millis(40);
 /// A switch to a mode that buffers more is reached by stretching for this
@@ -715,6 +730,8 @@ struct Stream {
     playing: bool,
     started: Instant,
     last_arrival: Instant,
+    /// Drift control is paused until then (see `HOLE`).
+    drift_resumes: Instant,
     /// Concealed frames inserted to raise the buffer to a higher target.
     stretched: u64,
     last_stretch: Instant,
@@ -754,6 +771,7 @@ impl Stream {
             playing: false,
             started: Instant::now(),
             last_arrival: Instant::now(),
+            drift_resumes: Instant::now(),
             stretched: 0,
             last_stretch: Instant::now(),
             trimmed: 0,

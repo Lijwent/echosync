@@ -8,8 +8,8 @@ reaches the same state with two commands.
 | File | What it does |
 |---|---|
 | `bootstrap.ps1` | Once, at the VM console: OpenSSH server, the dev machine's key, SSH firewall rule. |
-| `configuration.winget` | WinGet Configuration (DSC): Git, CMake, Rustup, Visual Studio 2022 Community with the MSVC x64 tools and the Windows 11 SDK. |
-| `setup.ps1` | Idempotent setup: applies the configuration, then Rust toolchain, WebView2, sshd, administrator key ACL, firewall rules for `echosync.exe`, no sleep on AC, `C:\dev` folders. `-Check` only reports drift. |
+| `configuration.winget` | WinGet Configuration (DSC): Git, CMake, Rustup, Android platform tools (adb), Visual Studio 2022 Community with the MSVC x64 tools and the Windows 11 SDK. |
+| `setup.ps1` | Idempotent setup: applies the configuration, then Rust toolchain and the Tauri CLI, WebView2, sshd, administrator key ACL, firewall rules for the echosync binaries, no sleep on AC, `C:\dev` folders and the repository clone. `-Check` only reports drift. |
 | `../../tools/vm-windows.sh` | From the dev machine: `provision [--check]`, `sync`, `build`, `test`, `ssh`. |
 
 ## New VM
@@ -47,12 +47,19 @@ matches, so `provision` is also how to check an existing VM.
 - **Licence.** `setup.ps1` prints the evaluation expiry date. After it, make a
   new VM; nothing on it needs to be kept (the source comes from this repo).
 
-## Source sync
+## Checkouts on the VM
 
-There is no shared git remote. `tools/vm-windows.sh sync` snapshots the
-working tree (uncommitted and untracked files included) as a commit on top of
-`HEAD`, without touching the index, `HEAD` or the stash. It sends a git bundle
-of what the VM doesn't have yet and checks it out detached in
-`C:\dev\echosync`. Builds go to `C:\dev\echosync\target`. The firewall rules
-cover `target\release\echosync.exe` and `target\debug\echosync.exe` there.
-The local ref `refs/vm/windows` records the last snapshot sent.
+- `C:\dev\echosync`: a normal clone of the GitHub repository (cloned by
+  `setup.ps1` when missing, on branch `m5-desktop`; never touched again by
+  the scripts). For working on the VM itself, e.g. with an agent running
+  in the desktop session.
+- `C:\dev\echosync-sync`: for building and testing from the Linux machine
+  without committing. `tools/vm-windows.sh sync` snapshots the working tree
+  (uncommitted and untracked files included) as a commit on top of `HEAD`,
+  without touching the index, `HEAD` or the stash. It sends a git bundle of
+  what the VM doesn't have yet and force-checks it out detached there, so
+  that folder is overwritten at each sync. The local ref `refs/vm/windows`
+  records the last snapshot sent.
+
+The firewall rules cover `echosync.exe` and `echosync-desktop.exe` under
+`target\release` and `target\debug` of both.

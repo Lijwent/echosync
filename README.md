@@ -10,7 +10,7 @@ Stream the audio your computer is playing to another device in real time.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap.
 
-## Status: M3 done (secure transport, discovery and pairing, validated between a Windows and a Linux VM)
+## Status: M4 (Android receiver) working, screen off included; M5 (desktop app) next
 
 | Crate | Role |
 |---|---|
