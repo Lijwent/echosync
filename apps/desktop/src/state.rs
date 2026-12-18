@@ -1,0 +1,228 @@
+//! What the app knows: its settings, what runs, and the receivers around.
+
+use echosync_net::{Fingerprint, Identity, PeerRole, TrustStore, TRUST_FILE};
+use echosync_proto::PlaybackMode;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+
+/// Settings kept in the config directory, next to `paired.txt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The receiver to send to, by name; `None`: a paired receiver on the
+    /// network (or pairing by code when there is none).
+    pub receiver: Option<String>,
+    /// "media" or "live".
+    pub mode: String,
+    /// Start receiving when the app starts.
+    pub receive_on_start: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            receiver: None,
+            mode: PlaybackMode::Media.as_str().to_string(),
+            receive_on_start: false,
+        }
+    }
+}
+
+const SETTINGS_FILE: &str = "desktop.json";
+
+impl Settings {
+    /// The saved settings, or the defaults if there are none (or they do
+    /// not parse).
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(SETTINGS_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join(SETTINGS_FILE), text)
+    }
+
+    pub fn mode(&self) -> PlaybackMode {
+        self.mode.parse().unwrap_or(PlaybackMode::Media)
+    }
+}
+
+/// What the window sends to a running sender.
+pub enum UiInput {
+    Pin(String),
+    Confirm(bool),
+}
+
+pub struct SenderRun {
+    /// Tells this run from a later one when it ends.
+    pub id: u64,
+    pub controls: Arc<echosync_sender::Controls>,
+    pub input: mpsc::Sender<UiInput>,
+    /// The receiver streamed to, once connected.
+    pub connected: Option<String>,
+}
+
+pub struct ReceiverRun {
+    pub id: u64,
+    pub controls: Arc<echosync_receiver::Controls>,
+    /// The sender playing, if any.
+    pub playing: Option<String>,
+}
+
+/// A receiver seen on the network.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub fingerprint: Option<Fingerprint>,
+    pub paired: bool,
+}
+
+#[derive(Default)]
+pub struct Inner {
+    pub settings: Settings,
+    pub sender: Option<SenderRun>,
+    pub receiver: Option<ReceiverRun>,
+    pub found: Vec<Found>,
+    next_id: u64,
+}
+
+impl Inner {
+    pub fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
+/// Managed by Tauri; reached with `app.state::<App>()`.
+pub struct App {
+    pub dir: PathBuf,
+    pub identity: Identity,
+    pub name: String,
+    inner: Mutex<Inner>,
+}
+
+impl App {
+    pub fn new(dir: PathBuf) -> Result<Self, String> {
+        let identity = Identity::load_or_create(&dir).map_err(|e| e.to_string())?;
+        let inner = Inner {
+            settings: Settings::load(&dir),
+            ..Inner::default()
+        };
+        Ok(Self {
+            dir,
+            identity,
+            name: echosync_net::default_device_name(),
+            inner: Mutex::new(inner),
+        })
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic in another thread leaves the data usable.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn trust(&self) -> Result<TrustStore, String> {
+        TrustStore::load(&self.dir.join(TRUST_FILE)).map_err(|e| e.to_string())
+    }
+
+    /// Paired receivers first, then the others, by name; each name once.
+    /// The receivers to offer in "Send to": seen on the network or paired.
+    pub fn receivers(&self, inner: &Inner) -> Vec<(String, bool)> {
+        let mut list: Vec<(String, bool)> = Vec::new();
+        let paired = self.trust().map(|t| t.peers().to_vec()).unwrap_or_default();
+        let paired_names = paired
+            .iter()
+            .filter(|p| p.role == PeerRole::Receiver)
+            .map(|p| p.name.clone());
+        let seen = inner.found.iter().map(|f| f.name.clone());
+        for name in paired_names.chain(seen) {
+            if !list.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                let is_paired = paired
+                    .iter()
+                    .any(|p| p.role == PeerRole::Receiver && p.name.eq_ignore_ascii_case(&name));
+                list.push((name, is_paired));
+            }
+        }
+        list.sort_by_key(|(n, p)| (!p, n.to_lowercase()));
+        list
+    }
+
+    /// Everything the window shows, for `get_state`.
+    pub fn snapshot(&self) -> Value {
+        let inner = self.lock();
+        let trust = self.trust();
+        let paired: Vec<Value> = trust
+            .as_ref()
+            .map(|t| t.peers().to_vec())
+            .unwrap_or_default()
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "role": match p.role {
+                        PeerRole::Receiver => "receiver",
+                        PeerRole::Sender => "sender",
+                    },
+                    "fingerprint": p.fingerprint.to_string(),
+                    "short": p.fingerprint.short(),
+                    "online": inner.found.iter().any(|f| f.fingerprint == Some(p.fingerprint)),
+                })
+            })
+            .collect();
+        let receivers: Vec<Value> = self
+            .receivers(&inner)
+            .into_iter()
+            .map(|(name, paired)| {
+                let online = inner
+                    .found
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case(&name));
+                json!({ "name": name, "paired": paired, "online": online })
+            })
+            .collect();
+        json!({
+            "name": self.name,
+            "fingerprint": self.identity.fingerprint.short(),
+            "configDir": self.dir.display().to_string(),
+            "settings": inner.settings,
+            "sending": inner.sender.is_some(),
+            "sendingTo": inner.sender.as_ref().and_then(|s| s.connected.clone()),
+            "receiving": inner.receiver.is_some(),
+            "playingFrom": inner.receiver.as_ref().and_then(|r| r.playing.clone()),
+            "receivers": receivers,
+            "paired": paired,
+            "trustError": trust.err(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("es-desktop-{}", std::process::id()));
+        assert_eq!(Settings::load(&dir), Settings::default());
+        let s = Settings {
+            receiver: Some("Living room".into()),
+            mode: "live".into(),
+            receive_on_start: true,
+        };
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        assert_eq!(s.mode(), PlaybackMode::Live);
+        // Unknown or missing fields fall back to defaults.
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"mode":"odd","extra":1}"#).unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!(s.mode(), PlaybackMode::Media);
+        assert_eq!(s.receiver, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

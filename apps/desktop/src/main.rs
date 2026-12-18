@@ -1,0 +1,257 @@
+//! EchoSync tray app (M5): sends this PC's audio to a receiver, or receives
+//! on it. The tray menu starts and stops both; the window shows paired
+//! devices, pairing codes and PINs, and live stats. The work is done by
+//! `echosync-sender` and `echosync-receiver`, the same code as the CLI.
+//!
+//! `--minimized` starts in the tray without showing the window.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod receiving;
+mod sending;
+mod state;
+mod tray;
+
+use echosync_net::{Browser, PeerRole};
+use serde_json::Value;
+use state::{App, Found, UiInput};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+
+pub fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// A QR code of `text`, as an SVG document.
+pub fn qr_svg(text: &str) -> String {
+    use qrcode::render::svg;
+    qrcode::QrCode::new(text.as_bytes())
+        .map(|c| {
+            c.render::<svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build()
+        })
+        .unwrap_or_default()
+}
+
+fn save_settings(app: &AppHandle, change: impl FnOnce(&mut state::Settings)) {
+    let state = app.state::<App>();
+    let settings = {
+        let mut inner = state.lock();
+        change(&mut inner.settings);
+        inner.settings.clone()
+    };
+    if let Err(e) = settings.save(&state.dir) {
+        let _ = app.emit("error", format!("Could not save the settings: {e}"));
+    }
+}
+
+/// Sends to this receiver from now on (`None`: automatic).
+pub fn choose_receiver(app: &AppHandle, name: Option<String>) {
+    save_settings(app, |s| s.receiver = name);
+    sending::restart(app);
+    sending::changed(app);
+}
+
+pub fn choose_mode(app: &AppHandle, mode: &str) {
+    let Ok(m) = mode.parse::<echosync_proto::PlaybackMode>() else {
+        return;
+    };
+    save_settings(app, |s| s.mode = m.as_str().to_string());
+    if let Some(s) = &app.state::<App>().lock().sender {
+        s.controls.set_mode(m);
+    }
+    sending::changed(app);
+}
+
+/// Stops what runs, lets the sender tell its receiver, and exits.
+pub fn quit(app: &AppHandle) {
+    let stopping = {
+        let state = app.state::<App>();
+        let mut inner = state.lock();
+        let s = inner.sender.take().map(|s| s.controls.stop()).is_some();
+        let r = inner.receiver.take().map(|r| r.controls.stop()).is_some();
+        s || r
+    };
+    if stopping {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    app.exit(0);
+}
+
+/// Keeps the list of receivers on the network up to date.
+fn discover(app: AppHandle) {
+    let mut browser = match Browser::start() {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = app.emit("error", format!("Cannot look for receivers: {e}"));
+            return;
+        }
+    };
+    let own = app.state::<App>().identity.fingerprint;
+    loop {
+        browser.next(Duration::from_secs(1));
+        let state = app.state::<App>();
+        let trust = state.trust().ok();
+        let found: Vec<Found> = browser
+            .poll()
+            .into_iter()
+            .filter(|d| d.fingerprint != Some(own))
+            .map(|d| Found {
+                paired: d.fingerprint.is_some_and(|fp| {
+                    trust
+                        .as_ref()
+                        .is_some_and(|t| t.is_trusted(&fp, PeerRole::Receiver))
+                }),
+                name: d.name,
+                fingerprint: d.fingerprint,
+            })
+            .collect();
+        let changed = {
+            let mut inner = state.lock();
+            let changed = inner.found != found;
+            inner.found = found;
+            changed
+        };
+        if changed {
+            sending::changed(&app);
+        }
+    }
+}
+
+#[tauri::command]
+fn get_state(app: AppHandle) -> Value {
+    app.state::<App>().snapshot()
+}
+
+#[tauri::command]
+fn start_sending(app: AppHandle) {
+    sending::start(&app);
+}
+
+#[tauri::command]
+fn stop_sending(app: AppHandle) {
+    sending::stop(&app);
+}
+
+#[tauri::command]
+fn set_receiver(app: AppHandle, name: Option<String>) {
+    choose_receiver(&app, name.filter(|n| !n.is_empty()));
+}
+
+#[tauri::command]
+fn set_mode(app: AppHandle, mode: String) {
+    choose_mode(&app, &mode);
+}
+
+#[tauri::command]
+fn enter_pin(app: AppHandle, pin: String) {
+    sending::input(&app, UiInput::Pin(pin));
+}
+
+#[tauri::command]
+fn confirm_pairing(app: AppHandle, yes: bool) {
+    sending::input(&app, UiInput::Confirm(yes));
+}
+
+#[tauri::command]
+fn start_receiving(app: AppHandle) {
+    receiving::start(&app);
+}
+
+#[tauri::command]
+fn stop_receiving(app: AppHandle) {
+    receiving::stop(&app);
+}
+
+#[tauri::command]
+fn set_receive_on_start(app: AppHandle, on: bool) {
+    save_settings(&app, |s| s.receive_on_start = on);
+}
+
+#[tauri::command]
+fn open_pairing(app: AppHandle) {
+    receiving::open_pairing(&app);
+}
+
+#[tauri::command]
+fn accept_invite(app: AppHandle, link: String) -> Result<String, String> {
+    receiving::accept_invite(&app, &link)
+}
+
+/// Forgets a paired device (by its full fingerprint). A receiver already
+/// running keeps it until restarted.
+#[tauri::command]
+fn forget(app: AppHandle, fingerprint: String) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut trust = state.trust()?;
+    if trust.remove_matching(&fingerprint) == 0 {
+        return Err("no such device".into());
+    }
+    trust.save().map_err(|e| e.to_string())?;
+    sending::changed(&app);
+    Ok(())
+}
+
+fn main() {
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let app_state = match App::new(echosync_net::config_dir()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("echosync-desktop: cannot load this device's identity: {e}");
+            std::process::exit(1);
+        }
+    };
+    let receive_on_start = app_state.lock().settings.receive_on_start;
+    tauri::Builder::default()
+        // Two copies would both listen on the receiver port: a second
+        // start shows the running one's window instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app)
+        }))
+        .manage(app_state)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            tray::create(&handle)?;
+            let h = handle.clone();
+            std::thread::Builder::new()
+                .name("discovery".into())
+                .spawn(move || discover(h))?;
+            if receive_on_start {
+                receiving::start(&handle);
+            }
+            if !minimized {
+                show_window(&handle);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps the app in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            start_sending,
+            stop_sending,
+            set_receiver,
+            set_mode,
+            enter_pin,
+            confirm_pairing,
+            start_receiving,
+            stop_receiving,
+            set_receive_on_start,
+            open_pairing,
+            accept_invite,
+            forget,
+        ])
+        .run(tauri::generate_context!())
+        .expect("run the EchoSync app");
+}

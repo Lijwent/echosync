@@ -20,7 +20,8 @@ too; add new ones the same way.
   docs (example names: "Living room", "Café PC & co").
 - Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets --
   -D warnings`, `cargo test --workspace`. Tests must pass on Linux and on
-  Windows.
+  Windows. For `apps/desktop` (its own workspace), the same three from
+  that directory.
 - Don't commit `apps/android/local.properties` or
   `apps/android/app/src/main/jniLibs` (machine-specific / built).
 - Prose (docs, comments, commit messages): plain, concrete, short sentences.
@@ -39,7 +40,7 @@ too; add new ones the same way.
 | `crates/echosync-ffi` | UniFFI bindings for the Android app; the phone's buffer limits |
 | `crates/echosync-cli` | `echosync send / receive / discover / devices / capture / compare / testsignal` |
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |
-| `apps/desktop` | M5: Tauri 2 tray app (to be created; binary name `echosync-desktop`) |
+| `apps/desktop` | M5: Tauri 2 tray app (`echosync-desktop`), its own Cargo workspace; see its README |
 | `infra/windows-vm` | The Windows VM's setup as code (WinGet configuration + `setup.ps1`) |
 | `tools/` | `soak.sh` + `soak_report.py` (long runs to a phone), `vm-windows.sh` |
 

@@ -611,7 +611,23 @@ away. In order:
    PC. A small window: paired devices (forget), the pairing code and PIN,
    live stats. Plain HTML/JS frontend with Tauri's global API, so the
    build needs no Node toolchain. Settings in the config directory next to
-   `paired.txt`.
+   `paired.txt`. ✅ `apps/desktop` (binary `echosync-desktop`), its own
+   Cargo workspace so the library crates and the CLI build without
+   WebKitGTK on Linux; builds land in the root `target/`. The window and
+   the tray drive `echosync-sender` and `echosync-receiver` on threads;
+   the sender's `Host` takes PINs and scan confirmations from the window.
+   Settings in `desktop.json`. Checked on the Windows VM's desktop session,
+   by clicking through it: the app paired with an unpaired CLI receiver by
+   its PIN and streamed (stats in the window from the receiver's reports);
+   Media→Live mid-stream reached the receiver; stop sent `Stop`; receiving
+   in the app showed its PIN and QR code, a CLI sender paired with it and
+   a 4 s tone played with no concealed frames or underruns; tray menu
+   (send to, receive, quit) and forget work. A receiver killed without an
+   mDNS goodbye was still listed as online a minute later: browsers keep
+   its PTR/TXT records for their TTL, 75 minutes by default. Receivers now
+   advertise them with 120 s, and a killed one went offline in the app
+   within 2.5 minutes. A second start of the app shows the running one's
+   window. Not done yet: autostart (step 6).
 3. **Device picker:** capture from a chosen output (already in the CLI:
    `--device`), play to a chosen output.
 4. **Per-app capture:** Windows process loopback

@@ -1,0 +1,32 @@
+[package]
+name = "echosync-desktop"
+description = "EchoSync tray app: send this PC's audio to a receiver, or receive on it"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.82"
+
+# Its own workspace: Tauri needs WebKitGTK on Linux, which the library
+# crates and the CLI do not. Builds land in the repository's target/
+# (.cargo/config.toml), where the firewall rules of the Windows VM expect
+# echosync-desktop.exe.
+[workspace]
+
+[[bin]]
+name = "echosync-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+echosync-proto = { path = "../../crates/echosync-proto" }
+echosync-audio = { path = "../../crates/echosync-audio" }
+echosync-net = { path = "../../crates/echosync-net" }
+echosync-receiver = { path = "../../crates/echosync-receiver" }
+echosync-sender = { path = "../../crates/echosync-sender" }

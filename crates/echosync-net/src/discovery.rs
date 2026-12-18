@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 pub const SERVICE_TYPE: &str = "_echosync._udp.local.";
 
+/// TTL of the advertised PTR and TXT records, in seconds.
+const RECORD_TTL: u32 = 120;
+
 fn mdns_err(e: mdns_sd::Error) -> NetError {
     NetError::Discovery(e.to_string())
 }
@@ -78,9 +81,14 @@ pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisemen
         ("name".to_string(), name.to_string()),
     ]
     .into();
-    let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, props)
+    let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, props)
         .map_err(mdns_err)?
         .enable_addr_auto();
+    // A receiver that vanishes without a goodbye (killed, Wi-Fi lost) stays
+    // in a browser's cache until its records expire. The default for PTR and
+    // TXT is 75 minutes; the desktop app browses all the time and would list
+    // it that long. Two minutes, like the SRV and address records.
+    info.set_other_ttl(RECORD_TTL).map_err(mdns_err)?;
     let fullname = info.get_fullname().to_string();
     daemon.register(info).map_err(mdns_err)?;
     Ok(Advertisement { daemon, fullname })

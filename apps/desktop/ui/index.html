@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EchoSync</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <svg class="logo" viewBox="0 0 512 512" aria-hidden="true">
+      <rect width="512" height="512" rx="112" fill="#16a34a"/>
+      <path d="M120 206h52l68-56v212l-68-56h-52z" fill="#fff"/>
+      <g fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round">
+        <path d="M296 196a84 84 0 0 1 0 120"/><path d="M344 148a152 152 0 0 1 0 216"/>
+      </g>
+    </svg>
+    <div>
+      <h1>EchoSync</h1>
+      <p class="muted" id="device">…</p>
+    </div>
+  </header>
+
+  <div id="error" class="banner" hidden></div>
+
+  <section class="card" id="send">
+    <div class="row head">
+      <h2>Send this PC's audio</h2>
+      <span class="pill" id="send-pill">Off</span>
+    </div>
+    <label class="field">
+      <span>Send to</span>
+      <select id="target"></select>
+    </label>
+    <div class="field">
+      <span>Mode</span>
+      <div class="segmented" role="radiogroup" aria-label="Mode">
+        <button type="button" data-mode="media" title="Films, video, music: buffers more, no dropouts">Media</button>
+        <button type="button" data-mode="live" title="Games, calls: lowest latency">Live</button>
+      </div>
+    </div>
+    <button type="button" class="primary" id="send-toggle">Start sending</button>
+    <p class="status" id="send-status"></p>
+    <dl class="stats" id="send-stats" hidden></dl>
+
+    <div class="pairing" id="send-pairing" hidden>
+      <p id="send-pairing-text"></p>
+      <div class="qr" id="send-qr"></div>
+      <p class="muted small" id="send-qr-note"></p>
+      <form id="pin-form" class="row">
+        <input id="pin" inputmode="numeric" autocomplete="off" maxlength="7"
+               placeholder="PIN shown on the receiver" aria-label="PIN">
+        <button type="submit">Pair</button>
+      </form>
+      <p class="hint" id="pin-message" hidden></p>
+    </div>
+
+    <div class="confirm" id="confirm" hidden>
+      <p id="confirm-text"></p>
+      <div class="row">
+        <button type="button" class="primary" id="confirm-yes">Pair</button>
+        <button type="button" id="confirm-no">Not now</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="receive">
+    <div class="row head">
+      <h2>Receive on this PC</h2>
+      <label class="switch">
+        <input type="checkbox" id="receive-toggle" aria-label="Receive on this PC">
+        <span></span>
+      </label>
+    </div>
+    <p class="status" id="receive-status">Off</p>
+    <dl class="stats" id="receive-stats" hidden></dl>
+    <div class="pairing" id="receive-pairing" hidden>
+      <p>On the sender, enter this PIN:</p>
+      <p class="pin" id="receive-pin"></p>
+      <div class="qr" id="receive-qr"></div>
+      <p class="muted small">or run there: <code id="receive-link"></code></p>
+    </div>
+    <div class="receive-actions" id="receive-actions" hidden>
+      <button type="button" id="open-pairing">Pair a new sender</button>
+      <form id="invite-form" class="row">
+        <input id="invite" autocomplete="off" placeholder="Paste a sender's code (echosync://pair?…)"
+               aria-label="A sender's code">
+        <button type="submit">Accept</button>
+      </form>
+    </div>
+    <label class="check">
+      <input type="checkbox" id="receive-on-start"> Receive when EchoSync starts
+    </label>
+  </section>
+
+  <section class="card">
+    <h2>Paired devices</h2>
+    <ul class="devices" id="devices"></ul>
+  </section>
+
+  <details class="card">
+    <summary>Activity</summary>
+    <ol class="log" id="log"></ol>
+  </details>
+
+  <script src="app.js"></script>
+</body>
+</html>
