@@ -422,29 +422,49 @@ Rules:
     because each leg sees a different certificate.
   - The link's fingerprint is checked before pairing starts.
   - The window closes after one successful pairing.
-  - **The other way round, for a phone receiver (M4):** a PC has no camera
-    to scan the receiver's code, but the phone does. When `echosync send`
-    meets an unpaired receiver, it also shows *its own* code,
-    `echosync://pair?fp=<sender fingerprint>&pin=<fresh PIN>&name=<name>`,
-    next to the PIN prompt. Scanning it in the app (or opening the link from
-    the system camera, after a confirmation, since any app could send it)
-    lets that one fingerprint pair with that PIN for 5 minutes, with or
-    without the pairing window open (`Listener::accept_invite`;
-    `echosync receive --invite LINK` on a PC). Meanwhile the sender checks
-    once a second with a `Hello` without a PIN (`ConnectOptions::probe`).
-    An untrusted sender's probe gets `NotPaired`, and costs no PIN attempt.
-    Once the invite is in, the answer is `Reject(InviteReady)`, and the
-    sender pairs with SPAKE2 as usual, using the invite's PIN, so both sides
-    still prove knowledge of the PIN and pin each other's certificates. A
-    wrong PIN spends the invite. Other senders still face the window's own
-    PIN. The receiver reports a repeated refusal from the same address only
-    once every 30 s, so the probes don't flood its log. Without a terminal,
-    `send --qr` waits for the scan (up to 5 minutes).
+  - **The other way round: the receiver scans the sender's code (M4).** A
+    PC has no camera to scan a receiver's code, but a phone does. The sender
+    shows *its own* code,
+    `echosync://pair?fp=<sender fingerprint>&pin=<PIN>&name=<name>`:
+    - **When:** `echosync send` with no receiver named and none paired on the
+      network shows it right away, before any receiver is found
+      (`pair_by_code`). Without a terminal, `send --qr` does the same and
+      waits up to 10 minutes. `send NAME` to an unpaired receiver shows it
+      next to the PIN prompt.
+    - **Refresh:** the PIN changes every 5 minutes, so a photo of the code
+      soon stops working. The previous PIN still pairs for one more period,
+      in case the code was scanned just before it changed.
+    - **The receiver:** scanning the code in the app lets that one
+      fingerprint pair with that PIN for 5 minutes, whether or not the
+      pairing window is open (`Listener::accept_invite`;
+      `echosync receive --invite LINK` on a PC). Opening the link from
+      another app (the system camera) is confirmed first, since any app or
+      web page could send it. Other senders still face the window's own
+      PIN. Two wrong PINs spend the invite (the sender tries its current PIN,
+      then the previous one).
+    - **Waiting without cost:** the sender keeps an mDNS browser open and,
+      once a second, sends every receiver it sees a `Hello` without a PIN
+      (`ConnectOptions::probe`). A receiver that did not scan the code
+      answers `NotPaired`; that costs no PIN attempt, and the receiver logs
+      the same refusal at most once every 30 s. A receiver that did answers
+      `Reject(InviteReady)`. A paired receiver that comes online meanwhile
+      is connected to directly. On a terminal, a typed PIN pairs with the
+      only unpaired receiver around.
+    - **Confirmation:** a receiver that answers `InviteReady` proves nothing
+      yet. Anyone who saw the code could have scanned it, and pairing means
+      the sender's audio goes to that receiver. So the sender asks "moto e22
+      (16c2-9f0a-…) scanned this device's code. Pair with it? [Y/n]". With
+      `--qr` and no terminal it accepts and says which receiver it was. A
+      receiver turned down is not asked about again until the code changes.
+    - **Then pairing as usual:** SPAKE2 with the code's PIN, so both sides
+      prove knowledge of the PIN and pin each other's certificates.
 - **Discovery:** the receiver advertises `_echosync._udp.local.` with
   `mdns-sd` (TXT: `fp`, `v`, `name`), skipping loopback interfaces. A bare
   `echosync send` browses for up to 3 s and stops early on a paired receiver.
-  It picks a paired receiver, else the only one found, else the last known
-  address of a paired receiver (for when discovery is blocked). It tries each
+  It picks a paired receiver, else the last known address of a paired
+  receiver (for when discovery is blocked). Otherwise it shows its pairing
+  code and waits for a scan (see Pairing). Without a terminal or `--qr`, it
+  takes the only receiver found. It tries each
   advertised address in turn. The TXT fingerprint only helps choose; TLS
   checks the real certificate.
 - **Reconnection:** when the connection drops, the sender keeps its capture
@@ -523,6 +543,7 @@ Rules:
 | **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR pairing (phone scans the sender's code) ✅, `NsdManager` if needed | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
 | **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
+| **Later: rooms** | Every sender connected to every receiver, a coordinator choosing where each sound plays (see below) | Music follows you between rooms with no re-pairing |
 
 **M5 firewall setup:** a receiver should work on the first try, without the
 user finding the firewall settings. The app runs unelevated, so the rule is
@@ -540,6 +561,35 @@ added by whatever already runs with admin rights, and only when missing:
   mDNS) and a ufw application profile. They are installed but not enabled;
   the post-install step enables them only if that firewall is active,
   because most desktops have none.
+
+**Later: many senders, many receivers (rooms).** The idea is a home system:
+every sender stays connected to every receiver, a coordinator decides which
+receivers play which sender, and senders stream audio only to the receivers
+actually playing. Several receivers may play one sender at once. What this
+asks of the current design:
+
+- **Idle connections:** a QUIC connection with no audio costs a keep-alive
+  per second, so N×M of them is cheap on a LAN. "Paused" would be a control
+  message: stop sending datagrams, keep the session and its pinned trust.
+- **Receivers with several sessions:** a receiver now keeps one session, and
+  a newer sender replaces the current one. Rooms need several open
+  sessions, with the coordinator choosing which one plays (or a mix).
+- **Fan-out:** one sender to several receivers is per-receiver unicast
+  datagrams (multicast is unreliable on Wi-Fi), with rate adaptation per
+  receiver or for the weakest one.
+- **Synchronized playback:** rooms within earshot of each other must play in
+  sync to within a few ms. Today each receiver holds its own buffer level.
+  Instead, all receivers of a stream would play each frame at a shared
+  playout time: sender timestamps mapped to a common clock (clock sync over
+  the control stream, NTP/PTP-style), with drift control aiming at that
+  time.
+- **Pairing N×M devices:** pairing each pair by hand does not scale. A
+  coordinator (or a "household" key) that every device pairs with once,
+  and that vouches for the others, would let a new receiver join every
+  sender at once. The pinned-fingerprint trust store and the invite codes
+  carry over to that.
+- **The coordinator:** first a role in the desktop app (M5); it needs a
+  control protocol to every device (play/pause/route, volume), and a UI.
 
 ## 9. Risks and mitigations
 

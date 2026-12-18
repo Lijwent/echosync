@@ -12,7 +12,8 @@ Done:
 - AAudio low-latency output (`echosync-audio/src/aaudio.rs`)
 - Compose UI: status, pairing PIN, live stats, paired senders (forget)
 - QR pairing: "Scan a sender's code" scans the code `echosync send` shows
-  for an unpaired receiver (CameraX + ZXing, no Play services). Opening an
+  when no paired receiver is around (CameraX + ZXing, no Play services).
+  The sender asks to confirm which receiver scanned it. Opening an
   `echosync://pair?…` link from another app (the system camera) asks for
   confirmation first.
 
@@ -199,3 +200,8 @@ showed the confirmation dialog. After tapping Pair, the sender printed
 and holds the camera, but decoding from the camera itself has not been tested
 yet: it needs a person holding the phone up to the screen. The emulator's
 virtual-scene camera showed only black in headless mode.
+
+**Code first.** A fresh sender ran `send --qr` with no receiver named: it
+showed its code straight away and watched the network. After the phone opened
+the code and the dialog was confirmed, the sender reported "moto e22
+(16c2-9f0a-…) scanned this device's code", paired and streamed.

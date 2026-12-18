@@ -178,7 +178,7 @@ fn pair_through_a_scanned_invite() {
 }
 
 #[test]
-fn a_wrong_pin_spends_an_invite() {
+fn two_wrong_pins_spend_an_invite() {
     let (_rid, l) = receiver(TrustStore::in_memory());
     let addr = l.local_addr();
     let sid = Identity::generate().unwrap();
@@ -188,9 +188,28 @@ fn a_wrong_pin_spends_an_invite() {
         pin: "123456".into(),
         name: String::new(),
     });
+    // The sender's previous code, then the current one: still pairs.
     match connect(&sid, &mut trust, addr, &opts(Some("654321"))) {
         Err(NetError::Rejected(RejectReason::WrongPin)) => {}
         other => panic!("{:?}", other.err()),
+    }
+    let s = connect(&sid, &mut trust, addr, &opts(Some("123456"))).unwrap();
+    assert!(s.peer().newly_paired);
+    drop(s);
+
+    // A second invite, two wrong PINs: spent.
+    let sid = Identity::generate().unwrap();
+    let mut trust = TrustStore::in_memory();
+    l.accept_invite(&Invite {
+        fingerprint: sid.fingerprint,
+        pin: "123456".into(),
+        name: String::new(),
+    });
+    for wrong in ["654321", "111111"] {
+        match connect(&sid, &mut trust, addr, &opts(Some(wrong))) {
+            Err(NetError::Rejected(RejectReason::WrongPin)) => {}
+            other => panic!("{:?}", other.err()),
+        }
     }
     // Gone, and the pairing window was never open.
     match connect(&sid, &mut trust, addr, &opts(Some("123456"))) {

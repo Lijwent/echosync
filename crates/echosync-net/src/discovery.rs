@@ -110,61 +110,111 @@ pub fn browse(
     timeout: Duration,
     mut done: impl FnMut(&Discovered) -> bool,
 ) -> Result<Vec<Discovered>, NetError> {
-    let daemon = ServiceDaemon::new().map_err(mdns_err)?;
-    let rx = daemon.browse(SERVICE_TYPE).map_err(mdns_err)?;
+    let mut b = Browser::start()?;
     let deadline = Instant::now() + timeout;
-    let mut found: Vec<(String, Discovered)> = Vec::new();
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        let Ok(event) = rx.recv_timeout(left) else {
-            break;
-        };
-        match event {
-            ServiceEvent::ServiceResolved(info) => {
-                let mut ips: Vec<IpAddr> = info
-                    .addresses
-                    .iter()
-                    .map(|a| a.to_ip_addr())
-                    // Link-local IPv6 needs a scope id that SocketAddr parsing
-                    // loses; skip it.
-                    .filter(
-                        |ip| !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80),
-                    )
-                    .collect();
-                ips.sort_by_key(address_rank);
-                let d = Discovered {
-                    name: info
-                        .txt_properties
-                        .get_property_val_str("name")
-                        .map(str::to_string)
-                        .unwrap_or_else(|| info.fullname.clone()),
-                    fingerprint: info
-                        .txt_properties
-                        .get_property_val_str("fp")
-                        .and_then(|s| s.parse().ok()),
-                    addrs: ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, info.port))
-                        .collect(),
-                };
-                if d.addrs.is_empty() {
-                    continue;
-                }
-                let stop = done(&d);
-                match found.iter_mut().find(|(n, _)| *n == info.fullname) {
-                    Some((_, old)) => *old = d,
-                    None => found.push((info.fullname.clone(), d)),
-                }
-                if stop {
+        match b.next(left) {
+            Some(d) if done(&d) => break,
+            Some(_) => {}
+            None => {
+                if Instant::now() < deadline {
+                    // The channel closed: nothing more will come.
                     break;
                 }
             }
-            ServiceEvent::ServiceRemoved(_, fullname) => found.retain(|(n, _)| *n != fullname),
-            _ => {}
         }
     }
-    let _ = daemon.stop_browse(SERVICE_TYPE);
-    let _ = daemon.shutdown();
-    Ok(found.into_iter().map(|(_, d)| d).collect())
+    Ok(b.found())
+}
+
+/// Receivers on the network, kept up to date for as long as it lives (a
+/// sender waiting for its code to be scanned watches the whole time).
+pub struct Browser {
+    daemon: ServiceDaemon,
+    rx: mdns_sd::Receiver<ServiceEvent>,
+    /// By mDNS full name.
+    found: Vec<(String, Discovered)>,
+}
+
+impl Browser {
+    pub fn start() -> Result<Self, NetError> {
+        let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+        let rx = daemon.browse(SERVICE_TYPE).map_err(mdns_err)?;
+        Ok(Self {
+            daemon,
+            rx,
+            found: Vec::new(),
+        })
+    }
+
+    /// Waits up to `timeout` for a receiver to appear or change; returns it.
+    pub fn next(&mut self, timeout: Duration) -> Option<Discovered> {
+        let deadline = Instant::now() + timeout;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(left).ok()? {
+                ServiceEvent::ServiceResolved(info) => {
+                    let Some(d) = to_discovered(&info) else {
+                        continue;
+                    };
+                    match self.found.iter_mut().find(|(n, _)| *n == info.fullname) {
+                        Some((_, old)) => *old = d.clone(),
+                        None => self.found.push((info.fullname.clone(), d.clone())),
+                    }
+                    return Some(d);
+                }
+                ServiceEvent::ServiceRemoved(_, fullname) => {
+                    self.found.retain(|(n, _)| *n != fullname)
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Takes in what arrived (without waiting) and returns all receivers.
+    pub fn poll(&mut self) -> Vec<Discovered> {
+        while self.next(Duration::ZERO).is_some() {}
+        self.found()
+    }
+
+    pub fn found(&self) -> Vec<Discovered> {
+        self.found.iter().map(|(_, d)| d.clone()).collect()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.daemon.stop_browse(SERVICE_TYPE);
+        let _ = self.daemon.shutdown();
+    }
+}
+
+fn to_discovered(info: &mdns_sd::ResolvedService) -> Option<Discovered> {
+    let mut ips: Vec<IpAddr> = info
+        .addresses
+        .iter()
+        .map(|a| a.to_ip_addr())
+        // Link-local IPv6 needs a scope id that SocketAddr parsing loses;
+        // skip it.
+        .filter(|ip| !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80))
+        .collect();
+    ips.sort_by_key(address_rank);
+    let d = Discovered {
+        name: info
+            .txt_properties
+            .get_property_val_str("name")
+            .map(str::to_string)
+            .unwrap_or_else(|| info.fullname.clone()),
+        fingerprint: info
+            .txt_properties
+            .get_property_val_str("fp")
+            .and_then(|s| s.parse().ok()),
+        addrs: ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, info.port))
+            .collect(),
+    };
+    (!d.addrs.is_empty()).then_some(d)
 }
 
 #[cfg(test)]

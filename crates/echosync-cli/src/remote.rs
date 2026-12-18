@@ -3,9 +3,9 @@
 
 use crate::{flag, opt, Result};
 use echosync_net::{
-    browse, config_dir, connect, default_device_name, normalize_pin, random_pin, ConnectOptions,
-    Discovered, Fingerprint, Identity, Invite, NetError, PeerRole, Session, TrustStore,
-    DEFAULT_PORT, TRUST_FILE,
+    browse, config_dir, connect, default_device_name, normalize_pin, random_pin, Browser,
+    ConnectOptions, Discovered, Fingerprint, Identity, Invite, NetError, PeerRole, Session,
+    TrustStore, DEFAULT_PORT, TRUST_FILE,
 };
 use echosync_proto::RejectReason;
 use std::io::{IsTerminal, Write};
@@ -143,10 +143,12 @@ fn is_paired(trust: &TrustStore, d: &Discovered) -> bool {
 ///
 /// - `echosync://…` link: address, expected fingerprint and PIN.
 /// - an address or a name: a receiver discovered under that name, else DNS.
-/// - nothing: a paired receiver on the network, else the only receiver on
-///   the network, else the last address of a paired one.
-pub fn resolve_target(arg: Option<&str>, trust: &TrustStore) -> Result<Target> {
-    match arg {
+/// - nothing: a paired receiver on the network, else the last address of a
+///   paired one. Otherwise, with `by_code` (a terminal, or `--qr`), pair by
+///   showing our code ([`pair_by_code`]); without, the only receiver on the
+///   network.
+pub fn resolve_target(arg: Option<&str>, trust: &TrustStore, by_code: bool) -> Result<Resolved> {
+    let target = match arg {
         Some(link) if link.starts_with("echosync://") => parse_link(link),
         Some(s) if s.parse::<SocketAddr>().is_ok() || s.parse::<IpAddr>().is_ok() => Ok(Target {
             addr: resolve_host(s)?,
@@ -194,7 +196,14 @@ pub fn resolve_target(arg: Option<&str>, trust: &TrustStore) -> Result<Target> {
             println!("looking for receivers on the network...");
             let found = browse(BROWSE_TIME, |d| is_paired(trust, d))?;
             if let Some(d) = found.iter().find(|d| is_paired(trust, d)) {
-                return Ok(discovered_target(d));
+                return Ok(Resolved::Target(discovered_target(d)));
+            }
+            let has_last = trust
+                .peers()
+                .iter()
+                .any(|p| p.role == PeerRole::Receiver && p.last_addr.is_some());
+            if by_code && !(found.is_empty() && has_last) {
+                return Ok(Resolved::ByCode);
             }
             match found.as_slice() {
                 [d] => Ok(discovered_target(d)),
@@ -240,7 +249,8 @@ pub fn resolve_target(arg: Option<&str>, trust: &TrustStore) -> Result<Target> {
                 }
             }
         }
-    }
+    };
+    target.map(Resolved::Target)
 }
 
 /// Lines typed on the terminal, read by one thread for the whole process:
@@ -262,42 +272,333 @@ fn stdin_lines() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String>>
     })
 }
 
-/// How long `send` waits for the receiver to scan its code without a terminal.
-const SCAN_WAIT: Duration = Duration::from_secs(300);
+/// What `send` connects to.
+pub enum Resolved {
+    Target(Target),
+    /// No receiver to pick: show our code and pair with whichever receiver
+    /// scans it ([`pair_by_code`]).
+    ByCode,
+}
 
-/// What ended the wait in [`pin_or_scan`].
-enum Waited {
-    /// Pair with this PIN (typed, or the invite's once scanned).
-    Pin(String),
-    /// The receiver still trusted us (we had forgotten it): connected.
+/// How long `send` waits for its code to be scanned without a terminal.
+const SCAN_WAIT: Duration = Duration::from_secs(600);
+
+/// How long one code is shown before it is replaced by a new one (a new
+/// PIN): a photo of the code stops being useful after this, plus one more
+/// period during which the previous code is still accepted.
+const CODE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// The code `send` shows for a receiver to scan (its fingerprint, a PIN and
+/// its name). The PIN changes every [`CODE_LIFETIME`]; the previous one
+/// still pairs for one more period, in case it was scanned just before.
+struct PairingCode {
+    fingerprint: Fingerprint,
+    name: String,
+    current: String,
+    previous: Option<String>,
+    shown: std::time::Instant,
+}
+
+impl PairingCode {
+    fn new(id: &Identity, name: &str) -> Self {
+        Self {
+            fingerprint: id.fingerprint,
+            name: name.to_string(),
+            current: random_pin(),
+            previous: None,
+            shown: std::time::Instant::now(),
+        }
+    }
+
+    fn invite(&self) -> Invite {
+        Invite {
+            fingerprint: self.fingerprint,
+            pin: self.current.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    /// Prints the code as a QR code and as a link.
+    fn show(&self) {
+        let link = self.invite().link();
+        println!();
+        if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
+            use qrcode::render::unicode::Dense1x2;
+            let img = code
+                .render::<Dense1x2>()
+                .dark_color(Dense1x2::Light)
+                .light_color(Dense1x2::Dark)
+                .quiet_zone(true)
+                .build();
+            println!("{img}");
+        }
+        println!("  Scan this with the EchoSync app on the receiver (\"Scan a sender's code\"),");
+        println!("  or on a PC receiver: echosync receive --invite '{link}'");
+        println!(
+            "  The code changes every {} minutes.",
+            CODE_LIFETIME.as_secs() / 60
+        );
+        println!();
+    }
+
+    /// Replaces the code once it has been shown for [`CODE_LIFETIME`];
+    /// returns whether it did.
+    fn refresh_if_due(&mut self) -> bool {
+        if self.shown.elapsed() < CODE_LIFETIME {
+            return false;
+        }
+        self.previous = Some(std::mem::replace(&mut self.current, random_pin()));
+        self.shown = std::time::Instant::now();
+        println!("\nNew code (the previous one still works for a few minutes):");
+        self.show();
+        true
+    }
+
+    /// The PINs a receiver may hold: current first.
+    fn pins(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.current).chain(self.previous.as_ref())
+    }
+}
+
+/// What a probe ([`ConnectOptions::probe`]) learned about a receiver.
+enum Probe {
+    /// It scanned our code: pair now.
+    Scanned,
+    /// Not yet (or it does not know codes), or it did not answer.
+    NotYet,
+    /// It still trusted us although we had forgotten it: connected.
     Connected(Box<Session>),
 }
 
-/// Waits for the PIN typed on the terminal (when `interactive`) or for the
-/// receiver to scan `invite`, checking with a probe once a second.
-fn pin_or_scan(
+fn probe(
     id: &Identity,
     trust: &mut TrustStore,
     target: &Target,
     opts: &ConnectOptions,
-    invite: &Invite,
-    interactive: bool,
-) -> Result<Waited> {
-    show_invite(invite);
+) -> Result<Probe> {
     let probe = ConnectOptions {
         pin: None,
         probe: true,
         timeout: Duration::from_secs(2),
         ..opts.clone()
     };
+    match connect_any(id, trust, target, &probe) {
+        Err(NetError::Rejected(RejectReason::InviteReady)) => Ok(Probe::Scanned),
+        Ok(s) => Ok(Probe::Connected(Box::new(s))),
+        // Not scanned yet; a receiver that does not know codes; briefly
+        // unreachable (a phone's Wi-Fi waking up); not the receiver its mDNS
+        // record claimed.
+        Err(NetError::Rejected(RejectReason::NotPaired))
+        | Err(NetError::Timeout | NetError::Connection(_))
+        | Err(NetError::FingerprintMismatch { .. }) => Ok(Probe::NotYet),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Pairs with a receiver that scanned our code: the current PIN, then the
+/// previous one.
+fn pair_scanned(
+    id: &Identity,
+    trust: &mut TrustStore,
+    target: &Target,
+    opts: &ConnectOptions,
+    code: &PairingCode,
+) -> std::result::Result<Session, NetError> {
+    let mut last = NetError::Rejected(RejectReason::WrongPin);
+    for pin in code.pins() {
+        let o = ConnectOptions {
+            pin: Some(pin.clone()),
+            ..opts.clone()
+        };
+        match connect_any(id, trust, target, &o) {
+            Err(e @ NetError::Rejected(RejectReason::WrongPin)) => last = e,
+            other => return other,
+        }
+    }
+    Err(last)
+}
+
+/// Asks on the terminal (or, without one, accepts and says so).
+fn confirm(question: &str, interactive: bool) -> Result<bool> {
+    if !interactive {
+        println!("{question} yes (--qr)");
+        return Ok(true);
+    }
+    print!("{question} [Y/n] ");
+    std::io::stdout().flush()?;
+    let answer = stdin_lines()
+        .lock()
+        .unwrap()
+        .recv()
+        .map_err(|_| "no answer")?;
+    Ok(!answer.trim().to_ascii_lowercase().starts_with('n'))
+}
+
+/// `send` with no receiver to pick: shows our code right away and pairs
+/// with the receiver that scans it, after confirmation. Meanwhile it
+/// watches the network: any receiver that appears is checked once a second
+/// (which costs it no PIN attempt), and a paired one that appears is
+/// connected to directly. On a terminal, a PIN typed in pairs with the
+/// receiver showing it, when there is only one.
+pub fn pair_by_code(
+    id: &Identity,
+    trust: &mut TrustStore,
+    our_name: &str,
+    send_buffer: usize,
+    interactive: bool,
+) -> Result<(Target, Session)> {
+    let opts = ConnectOptions {
+        name: our_name.to_string(),
+        pin: None,
+        expected: None,
+        probe: false,
+        timeout: Duration::from_secs(4),
+        send_buffer,
+    };
+    let mut code = PairingCode::new(id, our_name);
+    println!("No paired receiver here yet: pair one by scanning this device's code.");
+    code.show();
+    if interactive {
+        println!("  Or type the PIN a receiver shows. Waiting...");
+    } else {
+        println!("  Waiting...");
+    }
+    let mut browser = Browser::start()?;
+    let mut declined: Vec<Fingerprint> = Vec::new();
+    let started = std::time::Instant::now();
+    let mut last_check = std::time::Instant::now() - Duration::from_secs(1);
+    loop {
+        if code.refresh_if_due() {
+            // A receiver turned down holds an old code: ask again if it
+            // scans the new one.
+            declined.clear();
+        }
+        if !interactive && started.elapsed() > SCAN_WAIT {
+            return Err("no receiver scanned the code in time".into());
+        }
+        // Wait for news from the network, at most until the next check.
+        let wait = Duration::from_secs(1).saturating_sub(last_check.elapsed());
+        browser.next(wait.min(Duration::from_millis(200)));
+        if interactive {
+            let typed = stdin_lines().lock().unwrap().try_recv();
+            if let Ok(line) = typed {
+                if let Some(r) = typed_pin(id, trust, &opts, &browser.poll(), &line)? {
+                    return Ok(r);
+                }
+            }
+        }
+        if last_check.elapsed() < Duration::from_secs(1) {
+            continue;
+        }
+        last_check = std::time::Instant::now();
+        for d in browser.poll() {
+            let Some(fp) = d.fingerprint else { continue };
+            if declined.contains(&fp) {
+                continue;
+            }
+            let mut target = discovered_target(&d);
+            if is_paired(trust, &d) {
+                // A paired receiver came online: no pairing needed.
+                if let Ok(s) = connect_any(id, trust, &target, &opts) {
+                    println!("found {}, paired before", target.name);
+                    return Ok((target, s));
+                }
+                continue;
+            }
+            match probe(id, trust, &target, &opts)? {
+                Probe::NotYet => {}
+                Probe::Connected(s) => return Ok((target, *s)),
+                Probe::Scanned => {
+                    let question = format!(
+                        "\n{} ({}) scanned this device's code. Pair with it?",
+                        target.name,
+                        fp.short()
+                    );
+                    if !confirm(&question, interactive)? {
+                        println!("Not paired; still waiting for a scan.");
+                        // Until the code changes: it still holds this one.
+                        declined.push(fp);
+                        continue;
+                    }
+                    match pair_scanned(id, trust, &target, &opts, &code) {
+                        Ok(s) => {
+                            target.expected = Some(fp);
+                            return Ok((target, s));
+                        }
+                        Err(e) => println!("pairing with {} failed: {e}", target.name),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A line typed while [`pair_by_code`] waits: a PIN pairs with the only
+/// unpaired receiver around.
+fn typed_pin(
+    id: &Identity,
+    trust: &mut TrustStore,
+    opts: &ConnectOptions,
+    found: &[Discovered],
+    line: &str,
+) -> Result<Option<(Target, Session)>> {
+    let Some(pin) = normalize_pin(line) else {
+        if !line.trim().is_empty() {
+            println!("a PIN has 6 digits");
+        }
+        return Ok(None);
+    };
+    let unpaired: Vec<&Discovered> = found.iter().filter(|d| !is_paired(trust, d)).collect();
+    let [d] = unpaired.as_slice() else {
+        println!(
+            "{} receivers found: pair by scanning the code, or run `echosync send NAME`",
+            if unpaired.is_empty() { "no" } else { "several" }
+        );
+        return Ok(None);
+    };
+    let target = discovered_target(d);
+    let o = ConnectOptions {
+        pin: Some(pin),
+        expected: d.fingerprint,
+        ..opts.clone()
+    };
+    match connect_any(id, trust, &target, &o) {
+        Ok(s) => Ok(Some((target, s))),
+        Err(e) => {
+            println!("{e}");
+            Ok(None)
+        }
+    }
+}
+
+/// What ended the wait in [`pin_or_scan`].
+enum Waited {
+    /// Pair with this typed PIN.
+    Pin(String),
+    /// Paired by our code, or the receiver still trusted us: connected.
+    Connected(Box<Session>),
+}
+
+/// For a chosen receiver that is not paired: waits for the PIN typed on the
+/// terminal (when `interactive`) or for that receiver to scan our code,
+/// checking once a second.
+fn pin_or_scan(
+    id: &Identity,
+    trust: &mut TrustStore,
+    target: &Target,
+    opts: &ConnectOptions,
+    code: &mut PairingCode,
+    interactive: bool,
+) -> Result<Waited> {
+    code.show();
     let lines = interactive.then(stdin_lines);
-    let deadline = std::time::Instant::now() + SCAN_WAIT;
+    let started = std::time::Instant::now();
     loop {
         if interactive {
             print!("Enter the PIN shown on {}, or scan the code: ", target.name);
             std::io::stdout().flush()?;
         }
-        // One prompt per typed line; probes run in between.
+        // One prompt per typed line; checks run in between.
         loop {
             match lines.map(|l| l.lock().unwrap().recv_timeout(Duration::from_secs(1))) {
                 Some(Ok(line)) => match normalize_pin(&line) {
@@ -313,47 +614,25 @@ fn pin_or_scan(
                 Some(Err(_)) => {}
                 None => std::thread::sleep(Duration::from_secs(1)),
             }
-            match connect_any(id, trust, target, &probe) {
-                Err(NetError::Rejected(RejectReason::InviteReady)) => {
+            code.refresh_if_due();
+            match probe(id, trust, target, opts)? {
+                Probe::NotYet => {}
+                Probe::Connected(s) => return Ok(Waited::Connected(s)),
+                // The receiver the user picked: no need to confirm.
+                Probe::Scanned => {
                     if interactive {
                         println!();
                     }
                     println!("{} scanned the code; pairing...", target.name);
-                    return Ok(Waited::Pin(invite.pin.clone()));
+                    let s = pair_scanned(id, trust, target, opts, code)?;
+                    return Ok(Waited::Connected(Box::new(s)));
                 }
-                // Not scanned yet, or a receiver that does not know invites;
-                // or briefly unreachable (a phone's Wi-Fi waking up).
-                Err(NetError::Rejected(RejectReason::NotPaired))
-                | Err(NetError::Timeout | NetError::Connection(_)) => {}
-                Ok(s) => return Ok(Waited::Connected(Box::new(s))),
-                Err(e) => return Err(e.into()),
             }
-            if !interactive && std::time::Instant::now() > deadline {
+            if !interactive && started.elapsed() > SCAN_WAIT {
                 return Err("the code was not scanned in time".into());
             }
         }
     }
-}
-
-/// Prints a sender's invite as a QR code for the receiver's app to scan.
-fn show_invite(invite: &Invite) {
-    println!();
-    if let Ok(code) = qrcode::QrCode::new(invite.link().as_bytes()) {
-        use qrcode::render::unicode::Dense1x2;
-        let img = code
-            .render::<Dense1x2>()
-            .dark_color(Dense1x2::Light)
-            .light_color(Dense1x2::Dark)
-            .quiet_zone(true)
-            .build();
-        println!("{img}");
-    }
-    println!("  Scan this with the EchoSync app on the receiver (\"Scan a sender's code\"),");
-    println!(
-        "  or on a PC receiver: echosync receive --invite '{}'",
-        invite.link()
-    );
-    println!();
 }
 
 /// Tries each address of `target` until one answers.
@@ -375,8 +654,8 @@ fn connect_any(
 }
 
 /// Connects, asking for the PIN on the terminal when the receiver is not
-/// paired yet (or the PIN was wrong), while showing a QR code the receiver
-/// can scan instead. Without a terminal, waits for the scan only if
+/// paired yet (or the PIN was wrong), while showing our code for the
+/// receiver to scan instead. Without a terminal, waits for the scan only if
 /// `wait_scan` (`--qr`).
 pub fn connect_to(
     id: &Identity,
@@ -397,11 +676,7 @@ pub fn connect_to(
         timeout: Duration::from_secs(4),
         send_buffer,
     };
-    let invite = Invite {
-        fingerprint: id.fingerprint,
-        pin: random_pin(),
-        name: our_name.to_string(),
-    };
+    let mut code = PairingCode::new(id, our_name);
     let can_wait = interactive || wait_scan;
     loop {
         match connect_any(id, trust, target, &opts) {
@@ -414,7 +689,7 @@ pub fn connect_to(
                     "{} ({}) is not paired with this device yet.",
                     target.name, target.addr
                 );
-                match pin_or_scan(id, trust, target, &opts, &invite, interactive)? {
+                match pin_or_scan(id, trust, target, &opts, &mut code, interactive)? {
                     Waited::Pin(p) => opts.pin = Some(p),
                     Waited::Connected(s) => return Ok(*s),
                 }
@@ -423,7 +698,8 @@ pub fn connect_to(
                 r @ (RejectReason::WrongPin | RejectReason::TooManyAttempts),
             )) if interactive => {
                 println!("{r}");
-                match pin_or_scan(id, trust, target, &opts, &invite, interactive)? {
+                opts.pin = None;
+                match pin_or_scan(id, trust, target, &opts, &mut code, interactive)? {
                     Waited::Pin(p) => opts.pin = Some(p),
                     Waited::Connected(s) => return Ok(*s),
                 }
@@ -517,6 +793,26 @@ pub fn devices(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use echosync_net::pairing_link;
+
+    #[test]
+    fn code_refresh_keeps_the_previous_pin() {
+        let id = Identity::generate().unwrap();
+        let mut code = PairingCode::new(&id, "PC");
+        let first = code.current.clone();
+        assert!(!code.refresh_if_due());
+        assert_eq!(code.pins().collect::<Vec<_>>(), [&first]);
+
+        code.shown -= CODE_LIFETIME;
+        assert!(code.refresh_if_due());
+        let second = code.current.clone();
+        // Current first; the scanned-just-before one still accepted.
+        assert_eq!(code.pins().collect::<Vec<_>>(), [&second, &first]);
+        assert_eq!(code.invite().pin, second);
+
+        code.shown -= CODE_LIFETIME;
+        assert!(code.refresh_if_due());
+        assert!(!code.pins().any(|p| *p == first), "two codes old: expired");
+    }
 
     #[test]
     fn links_roundtrip() {

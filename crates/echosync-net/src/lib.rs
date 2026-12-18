@@ -16,12 +16,12 @@ mod session;
 mod tls;
 mod trust;
 
-pub use discovery::{advertise, browse, Advertisement, Discovered, SERVICE_TYPE};
+pub use discovery::{advertise, browse, Advertisement, Browser, Discovered, SERVICE_TYPE};
 pub use identity::{Fingerprint, Identity};
 pub use pairing::{normalize_pin, random_pin, PIN_DIGITS};
 pub use session::{
     audio_send_buffer, connect, listen, ConnectOptions, DatagramError, LinkStats, ListenOptions,
-    Listener, ListenerEvent, PeerInfo, Session, INVITE_LIFETIME, MAX_PIN_FAILURES,
+    Listener, ListenerEvent, PeerInfo, Session, INVITE_ATTEMPTS, INVITE_LIFETIME, MAX_PIN_FAILURES,
     SEND_QUEUE_TARGET,
 };
 pub use trust::{PeerRole, TrustStore, TrustedPeer};

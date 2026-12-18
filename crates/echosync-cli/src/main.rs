@@ -261,17 +261,26 @@ fn send(args: &[String]) -> Result<()> {
     let name = remote::device_name(args)?;
     let wait_scan = flag(args, "--qr");
     let (identity, mut trust) = remote::load_identity()?;
-    let mut target = remote::resolve_target(target_arg.as_deref(), &trust)?;
-    println!("connecting to {target}...");
-    let mut session = remote::connect_to(
-        &identity,
-        &mut trust,
-        &target,
-        &name,
-        pin,
-        send_buffer,
-        wait_scan,
-    )?;
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let resolved = remote::resolve_target(target_arg.as_deref(), &trust, interactive || wait_scan)?;
+    let (mut target, mut session) = match resolved {
+        remote::Resolved::Target(target) => {
+            println!("connecting to {target}...");
+            let session = remote::connect_to(
+                &identity,
+                &mut trust,
+                &target,
+                &name,
+                pin,
+                send_buffer,
+                wait_scan,
+            )?;
+            (target, session)
+        }
+        remote::Resolved::ByCode => {
+            remote::pair_by_code(&identity, &mut trust, &name, send_buffer, interactive)?
+        }
+    };
     // Paired now: reconnects must not try to pair again with the same PIN.
     target.pin = None;
 
@@ -498,7 +507,9 @@ fn send(args: &[String]) -> Result<()> {
             }
             // A discovered receiver may come back at another address.
             if !target_arg.as_deref().is_some_and(|a| a.contains(':')) {
-                if let Ok(t) = remote::resolve_target(target_arg.as_deref(), &trust) {
+                if let Ok(remote::Resolved::Target(t)) =
+                    remote::resolve_target(target_arg.as_deref(), &trust, false)
+                {
                     target = remote::Target { pin: None, ..t };
                 }
             }

@@ -455,10 +455,17 @@ struct ScannedInvite {
     fingerprint: Fingerprint,
     pin: String,
     expires: std::time::Instant,
+    failures: u32,
 }
 
 /// How long a scanned invite waits for its sender.
 pub const INVITE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// Wrong PINs that spend an invite. Two: a sender replaces its code every
+/// few minutes, and tries its current PIN and then the previous one, in
+/// case the receiver scanned the code just before it changed. Only the
+/// sender whose fingerprint is in the invite gets these attempts.
+pub const INVITE_ATTEMPTS: u32 = 2;
 
 struct Shared {
     trust: TrustStore,
@@ -518,6 +525,7 @@ impl Listener {
             fingerprint: invite.fingerprint,
             pin: invite.pin.clone(),
             expires: std::time::Instant::now() + INVITE_LIFETIME,
+            failures: 0,
         });
     }
 
@@ -672,9 +680,15 @@ async fn accept_inner(
             };
             if !key.verify(&mac) {
                 if invited {
-                    // The sender holds the invite's PIN, so a mismatch is
-                    // no typo: the invite is spent.
-                    shared.lock().unwrap().invite = None;
+                    {
+                        let mut s = shared.lock().unwrap();
+                        if let Some(i) = s.invite.as_mut() {
+                            i.failures += 1;
+                            if i.failures >= INVITE_ATTEMPTS {
+                                s.invite = None;
+                            }
+                        }
+                    }
                     return Err(reject(&conn, &mut send, RejectReason::WrongPin).await);
                 }
                 let new_pin = {
