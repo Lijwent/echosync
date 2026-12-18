@@ -504,6 +504,7 @@ dependencies = [
  "echosync-net",
  "echosync-proto",
  "echosync-receiver",
+ "echosync-sender",
  "qrcode",
  "tempfile",
 ]
@@ -556,6 +557,16 @@ dependencies = [
 
 [[package]]
 name = "echosync-receiver"
+version = "0.1.0"
+dependencies = [
+ "echosync-audio",
+ "echosync-core",
+ "echosync-net",
+ "echosync-proto",
+]
+
+[[package]]
+name = "echosync-sender"
 version = "0.1.0"
 dependencies = [
  "echosync-audio",

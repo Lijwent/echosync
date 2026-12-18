@@ -356,6 +356,8 @@ echosync/
 │   ├── echosync-audio/           # platform capture/playback backends (cfg per OS)
 │   ├── echosync-receiver/        # the receive loop (network → jitter buffer →
 │   │                             # drift → output) as a library, with events
+│   ├── echosync-sender/          # the send loop (pairing → capture → encode →
+│   │                             # rate adaptation → session) as a library
 │   ├── echosync-cli/             # `echosync send` / `echosync receive`
 │   └── echosync-ffi/             # UniFFI bindings for the Android app
 ├── apps/
@@ -595,7 +597,15 @@ away. In order:
 1. **`echosync-sender` crate:** the send loop (capture → encode → rate
    adaptation → session, reconnection, pairing by code) moves out of the CLI
    into a library with events and controls, as `echosync-receiver` did for
-   the phone app. The CLI keeps its output.
+   the phone app. The CLI keeps its output. ✅ `echosync_sender::run` takes
+   a `Host` (events; typed PINs and the confirmation of a scan, which the
+   CLI reads from the terminal and the app will take from its window) and
+   `Controls` (stop, playback mode mid-stream). Errors that need a hint
+   (no receiver, PIN needed, frame too large) are a typed `SendError`; the
+   CLI adds the flags to type. Checked on the Windows VM: the e2e tests,
+   pairing by link and a reconnect to a restarted receiver over loopback,
+   with the same lines as before (`tools/soak_report.py` parses them).
+   `cargo test --workspace` also passes on Linux (Ubuntu VM).
 2. **Tray app (`apps/desktop`, Tauri 2):** one process that can send and
    receive. Tray menu: start/stop sending, pick the receiver, receive on this
    PC. A small window: paired devices (forget), the pairing code and PIN,

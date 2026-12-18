@@ -19,6 +19,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and roadmap
 | `echosync-audio` | Capture of the system output (**WASAPI loopback** / **PipeWire sink monitor**) and playback (**WASAPI** / **PipeWire** / **AAudio**) |
 | `echosync-net` | QUIC transport (audio datagrams + control stream), device identity, PIN pairing, mDNS discovery |
 | `echosync-receiver` | The receive loop as a library (used by the CLI and the Android app) |
+| `echosync-sender` | The send loop as a library: finding and pairing a receiver, capture, encoding, rate adaptation, reconnection (used by the CLI and the desktop app) |
 | `echosync-ffi` | UniFFI bindings for the Android app (`apps/android`) |
 | `echosync-cli` | `echosync send` / `receive` / `discover` / `devices` / `capture` / `compare` / `testsignal` |
 

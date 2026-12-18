@@ -16,6 +16,7 @@ echosync-core = { workspace = true, features = ["opus"] }
 echosync-audio.workspace = true
 echosync-net.workspace = true
 echosync-receiver.workspace = true
+echosync-sender.workspace = true
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]

@@ -33,13 +33,13 @@ mod remote;
 
 use echosync_audio::{
     open_null_playback, open_system_capture, open_system_playback, open_tapped_null_playback,
-    CaptureConfig, CapturedStream, PlaybackConfig, PlaybackStream,
+    CaptureConfig, PlaybackConfig, PlaybackStream,
 };
-use echosync_core::{new_codec, AudioSource, EncoderSettings, RateAdapter, SineSource};
-use echosync_net::{is_local_address, normalize_pin, DatagramError, NetError, DEFAULT_PORT};
-use echosync_proto::{AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
+use echosync_core::{AudioSource, EncoderSettings};
+use echosync_net::{is_local_address, normalize_pin, DEFAULT_PORT};
+use echosync_proto::{Codec, StreamConfig};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -104,27 +104,6 @@ where
     }
 }
 
-/// Paces a loop at a fixed period without accumulating drift.
-struct Ticker {
-    next: Instant,
-    period: Duration,
-}
-
-impl Ticker {
-    fn new(period: Duration) -> Self {
-        Self {
-            next: Instant::now(),
-            period,
-        }
-    }
-    fn wait(&mut self) {
-        self.next += self.period;
-        if let Some(d) = self.next.checked_duration_since(Instant::now()) {
-            std::thread::sleep(d);
-        }
-    }
-}
-
 fn capture_config(args: &[String]) -> Result<CaptureConfig> {
     let cfg = StreamConfig::default();
     let device: String = opt(args, "--device", String::new())?;
@@ -136,77 +115,9 @@ fn capture_config(args: &[String]) -> Result<CaptureConfig> {
     })
 }
 
-/// Largest frame duration (whole ms) whose datagram fits `max` bytes.
-fn max_frame_ms(cfg: &StreamConfig, bytes_per_sample: usize, max: usize) -> u16 {
-    let per_ms = cfg.sample_rate as usize / 1000 * cfg.channels as usize * bytes_per_sample;
-    (max.saturating_sub(echosync_proto::AUDIO_HEADER_LEN) / per_ms) as u16
-}
-
-/// A WAV file played once, then silence. Paced by the sender's timer, like
-/// the tone, so runs are repeatable.
-struct FileSource {
-    samples: Vec<f32>,
-    pos: usize,
-    sample_rate: u32,
-    channels: u16,
-}
-
-impl FileSource {
-    fn open(path: &str, sample_rate: u32, channels: u16) -> Result<Self> {
-        let w = echosync_core::wav::read(path)?;
-        if w.sample_rate != sample_rate {
-            return Err(format!(
-                "{path} is {} Hz; the stream is {sample_rate} Hz (resample it first)",
-                w.sample_rate
-            )
-            .into());
-        }
-        let samples = match (w.channels, channels) {
-            (a, b) if a == b => w.samples,
-            (1, n) => w
-                .samples
-                .iter()
-                .flat_map(|&s| std::iter::repeat_n(s, n as usize))
-                .collect(),
-            (a, b) => return Err(format!("{path} has {a} channels; the stream has {b}").into()),
-        };
-        Ok(Self {
-            samples,
-            pos: 0,
-            sample_rate,
-            channels,
-        })
-    }
-
-    fn frames(&self) -> usize {
-        self.samples.len() / self.channels as usize
-    }
-
-    fn duration_s(&self) -> f64 {
-        self.frames() as f64 / self.sample_rate as f64
-    }
-}
-
-impl AudioSource for FileSource {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn channels(&self) -> u16 {
-        self.channels
-    }
-
-    fn read(&mut self, out: &mut [f32]) -> std::io::Result<()> {
-        let n = out.len().min(self.samples.len().saturating_sub(self.pos));
-        out[..n].copy_from_slice(&self.samples[self.pos..self.pos + n]);
-        out[n..].fill(0.0);
-        self.pos += n;
-        Ok(())
-    }
-}
-
 fn send(args: &[String]) -> Result<()> {
-    let target_arg = args.first().filter(|a| !a.starts_with("--")).cloned();
+    use echosync_sender::{stream_config, Controls, FileSource, SenderOptions, Source};
+    let target = args.first().filter(|a| !a.starts_with("--")).cloned();
     let pin = match opt(args, "--pin", String::new())?.as_str() {
         "" => None,
         p => Some(normalize_pin(p).ok_or("--pin needs 6 digits")?),
@@ -215,354 +126,103 @@ fn send(args: &[String]) -> Result<()> {
     // 0 = until Ctrl-C.
     let seconds: f32 = opt(args, "--seconds", 0.0)?;
     let freq: f32 = opt(args, "--freq", 440.0)?;
-    // Simulated loss, to see the receiver's concealment at work.
-    let loss: f32 = opt(args, "--loss", 0.0)?;
     let codec_name: String = if flag(args, "--raw") {
         "raw".to_string()
     } else {
         opt(args, "--codec", "opus".to_string())?
     };
-    let settings = EncoderSettings {
-        bitrate: opt::<u32>(args, "--bitrate", 192)? * 1000,
-        expected_loss_pct: opt(args, "--expected-loss", 0)?,
-    };
-    let min_bitrate = opt::<u32>(args, "--min-bitrate", 64)? * 1000;
-    // Media (music, video a player can sync) or live (games, calls): how
-    // much the receiver may buffer.
-    let mode: echosync_proto::PlaybackMode = opt(args, "--mode", "media".to_string())?.parse()?;
-    // Uncompressed frames use short durations so each one fits in a single
-    // QUIC datagram (QUIC never fragments: larger ones cannot be sent).
-    let (codec_kind, default_frame_ms, sample_bytes) = match codec_name.as_str() {
-        "opus" => (Codec::Opus, 10, 0),
-        "pcm" => (Codec::PcmS16, 5, 2), // 960 B per frame
-        "raw" => (Codec::PcmF32, 3, 4), // 1152 B per frame
+    let codec = match codec_name.as_str() {
+        "opus" => Codec::Opus,
+        "pcm" => Codec::PcmS16,
+        "raw" => Codec::PcmF32,
         other => return Err(format!("unknown --codec {other:?} (opus|pcm|raw)").into()),
     };
-    let cfg = StreamConfig {
-        codec: codec_kind,
-        frame_ms: opt(args, "--frame-ms", default_frame_ms)?,
-        ..StreamConfig::default()
+    let default = stream_config(codec);
+    let stream = StreamConfig {
+        frame_ms: opt(args, "--frame-ms", default.frame_ms)?,
+        ..default
     };
-    if cfg.frame_ms == 0 {
+    if stream.frame_ms == 0 {
         return Err("--frame-ms must be at least 1".into());
     }
-    let file_source = match source_kind.strip_prefix("file:") {
-        Some(path) => Some(FileSource::open(path, cfg.sample_rate, cfg.channels)?),
-        None if matches!(source_kind.as_str(), "system" | "tone") => None,
-        None => {
-            return Err(format!("unknown --source {source_kind:?} (system|tone|file:WAV)").into())
-        }
-    };
-    let file_frames = file_source.as_ref().map(|f| f.frames());
-    let adapt = codec_kind == Codec::Opus && !flag(args, "--no-adapt");
-    // Lets about 50 ms of audio wait when the link is congested; older
-    // frames are dropped at the sender rather than arriving too late.
-    let stream_bitrate = match codec_kind {
-        Codec::Opus => settings.bitrate,
-        _ => cfg.sample_rate * cfg.channels as u32 * sample_bytes as u32 * 8,
-    };
-    let send_buffer =
-        echosync_net::audio_send_buffer(stream_bitrate, Duration::from_millis(cfg.frame_ms as u64));
-    let name = remote::device_name(args)?;
-    let wait_scan = flag(args, "--qr");
-    let (identity, mut trust) = remote::load_identity()?;
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let resolved = remote::resolve_target(target_arg.as_deref(), &trust, interactive || wait_scan)?;
-    let (mut target, mut session) = match resolved {
-        remote::Resolved::Target(target) => {
-            println!("connecting to {target}...");
-            let session = remote::connect_to(
-                &identity,
-                &mut trust,
-                &target,
-                &name,
-                pin,
-                send_buffer,
-                wait_scan,
-            )?;
-            (target, session)
-        }
-        remote::Resolved::ByCode => {
-            remote::pair_by_code(&identity, &mut trust, &name, send_buffer, interactive)?
-        }
-    };
-    // Paired now: reconnects must not try to pair again with the same PIN.
-    target.pin = None;
-
-    // A real capture is paced by the sound card; the test tone by a timer.
-    let mut capture: Option<CapturedStream> = None;
-    let mut synthetic: Box<dyn AudioSource> = match file_source {
-        Some(f) => {
-            println!(
-                "sending {} ({:.1} s)",
-                source_kind.trim_start_matches("file:"),
-                f.duration_s()
-            );
-            Box::new(f)
-        }
-        None => Box::new(SineSource::new(cfg.sample_rate, cfg.channels, freq)),
-    };
-    match source_kind.as_str() {
-        "system" => {
-            capture = Some(open_system_capture(capture_config(args)?)?);
-            println!("capturing system audio output");
-        }
-        "tone" => println!("sending a {freq} Hz test tone"),
-        _ => {}
-    }
-
-    let frame_len = cfg.samples_per_channel() * cfg.channels as usize;
-    let mut pcm = vec![0.0f32; frame_len];
-    let mut payload = Vec::new();
-    // A file plays once, plus 0.2 s of silence so the receiver plays its
-    // end out before the stream stops; --seconds overrides.
-    let frames = match (&file_frames, seconds) {
-        (Some(n), s) if s <= 0.0 => {
-            (*n as u64 + cfg.sample_rate as u64 / 5).div_ceil(cfg.samples_per_channel() as u64)
-        }
-        _ => (seconds * 1000.0 / cfg.frame_ms as f32) as u64,
-    };
-    let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
-    let mut dropped = 0u32;
-    let mut too_large = 0u32;
-    let mut total: u64 = 0;
-    // Test aid: run the tone's clock fast (+) or slow (−) to exercise the
-    // receiver's drift correction. Real captures follow the sound card.
-    let skew_ppm: f64 = opt(args, "--clock-skew-ppm", 0.0)?;
-    let mut ticker = Ticker::new(Duration::from_secs_f64(
-        cfg.frame_ms as f64 / 1000.0 / (1.0 + skew_ppm * 1e-6),
-    ));
-
-    loop {
-        let peer = session.peer().clone();
-        println!(
-            "{} {} ({}, {}), rtt {:.1} ms",
-            if peer.newly_paired {
-                "paired with"
-            } else {
-                "connected to"
-            },
-            peer.name,
-            peer.addr,
-            peer.fingerprint.short(),
-            session.rtt().as_secs_f64() * 1e3
-        );
-        if sample_bytes > 0 {
-            let bytes = echosync_proto::AUDIO_HEADER_LEN + frame_len * sample_bytes;
-            let max = session.max_datagram_size().unwrap_or(0);
-            if bytes > max {
-                return Err(format!(
-                    "{bytes}-byte frames do not fit in one {max}-byte datagram; \
-                     use --frame-ms {} or less",
-                    max_frame_ms(&cfg, sample_bytes, max)
+    let (source, description) = match source_kind.as_str() {
+        "system" => (
+            Source::System(capture_config(args)?),
+            "capturing system audio output".to_string(),
+        ),
+        "tone" => (
+            Source::Tone { freq },
+            format!("sending a {freq} Hz test tone"),
+        ),
+        s => match s.strip_prefix("file:") {
+            Some(path) => {
+                let f = FileSource::open(path, stream.sample_rate, stream.channels)
+                    .map_err(|e| e as Box<dyn std::error::Error>)?;
+                let d = format!("sending {path} ({:.1} s)", f.duration_s());
+                (Source::File(f), d)
+            }
+            None => {
+                return Err(
+                    format!("unknown --source {source_kind:?} (system|tone|file:WAV)").into(),
                 )
-                .into());
             }
-        }
-        // Each session is a new stream: fresh encoder, sequence and adaptation.
-        let mut codec = new_codec(codec_kind, &cfg, settings)?;
-        let mut adapter = RateAdapter::new(settings, min_bitrate);
-        let mut report: Option<ReceiverReport> = None;
-        session.send_control(Control::StreamConfig {
-            config: cfg,
-            bitrate: if codec_kind == Codec::Opus {
-                settings.bitrate
-            } else {
-                0
-            },
-        });
-        session.send_control(Control::Mode(mode));
-        println!(
-            "streaming: {:?}, {} ms frames, {} mode{}",
-            codec.kind(),
-            cfg.frame_ms,
-            mode.as_str(),
-            if codec_kind == Codec::Opus {
-                format!(", {} kbps target", settings.bitrate / 1000)
-            } else {
-                String::new()
-            }
-        );
-        let mut sent_bytes = 0usize;
-        let mut last_report = Instant::now();
-        let mut seq: u32 = 0;
-        let mut lost: Option<String> = None;
-        // Longest gap between two sends this second (sender-side stalls).
-        let mut last_send: Option<Instant> = None;
-        let mut max_send_gap = Duration::ZERO;
-        while frames == 0 || total < frames {
-            match capture.as_mut() {
-                Some(c) => c.read(&mut pcm)?,
-                None => {
-                    ticker.wait();
-                    synthetic.read(&mut pcm)?;
-                }
-            }
-            codec.encode(&pcm, &mut payload)?;
-            let ts = seq as u64 * cfg.samples_per_channel() as u64;
-            let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
-            if seq == 0 {
-                header = header.with_marker();
-            }
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            if (rng % 10_000) as f32 / 10_000.0 < loss {
-                dropped += 1;
-            } else {
-                let packet = header.encode_packet(&payload);
-                let t = Instant::now();
-                if let Some(l) = last_send {
-                    max_send_gap = max_send_gap.max(t - l);
-                }
-                last_send = Some(t);
-                match session.send_audio(&packet) {
-                    Ok(()) => sent_bytes += packet.len(),
-                    // The path MTU shrank (black-hole fallback): the frame is lost.
-                    Err(DatagramError::TooLarge(max)) => {
-                        too_large += 1;
-                        if too_large == 1 {
-                            eprintln!(
-                                "warning: {}-byte frame exceeds the {max}-byte datagram limit",
-                                packet.len()
-                            );
-                        }
-                    }
-                    Err(DatagramError::Closed) => {}
-                }
-            }
-            // Receiver reports (about once a second).
-            while let Some(msg) = session.try_recv_control() {
-                let Control::Report(r) = msg else { continue };
-                report = Some(r);
-                if !adapt {
-                    continue;
-                }
-                if let Some(new) = adapter.on_report(r) {
-                    codec.configure(new)?;
-                    println!(
-                        "adapt: loss {:.1}% -> bitrate {} kbps, expected loss {}%",
-                        adapter.loss_pct(),
-                        new.bitrate / 1000,
-                        new.expected_loss_pct
-                    );
-                }
-            }
-            seq = seq.wrapping_add(1);
-            total += 1;
-            if let Some(why) = session.closed() {
-                lost = Some(why);
-                break;
-            }
-
-            if last_report.elapsed() >= Duration::from_secs(1) {
-                let kbps = sent_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0;
-                sent_bytes = 0;
-                let capture_info = match &capture {
-                    Some(c) => {
-                        let s = c.stats();
-                        let total = (s.captured + s.silence_filled).max(1) as f32;
-                        format!(
-                            " | capture: captured={:.0}% silence-filled={:.0}% buffered={}ms dropped={} overrun={}",
-                            100.0 * s.captured as f32 / total,
-                            100.0 * s.silence_filled as f32 / total,
-                            c.buffered().as_millis(),
-                            s.dropped_for_latency,
-                            s.overrun
-                        )
-                    }
-                    None => String::new(),
-                };
-                let receiver_info = match &report {
-                    Some(r) => format!(
-                        " | receiver: concealed={} underrun={} dev-underrun={}ms jitter={:.1}ms \
-                         buffer={}/{}ms drift={:+}ppm gaps={}/{}/{}ms{}",
-                        r.concealed,
-                        r.underruns,
-                        r.device_underrun_ms,
-                        r.jitter_us as f64 / 1000.0,
-                        r.buffer_level_ms,
-                        r.buffer_target_ms,
-                        r.drift_ppm,
-                        r.max_gap_net_ms,
-                        r.max_gap_loop_ms,
-                        r.max_loop_ms,
-                        if adapt {
-                            format!(" loss={:.1}%", adapter.loss_pct())
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    None => " | receiver: no report yet".to_string(),
-                };
-                // Congestion state: shows whether QUIC ever throttles the
-                // stream (unsent = queued but not sent yet, or dropped as stale).
-                let link = session.link_stats();
-                println!(
-                    "sent={seq} rate={kbps:.0}kbps send-gap={}ms rtt={:.1}ms | link: cwnd={}KB lost={} \
-                     congestion={} unsent={}{capture_info}{receiver_info}",
-                    max_send_gap.as_millis(),
-                    link.rtt.as_secs_f64() * 1e3,
-                    link.cwnd / 1024,
-                    link.lost_packets,
-                    link.congestion_events,
-                    link.datagrams_queued.saturating_sub(link.datagrams_sent),
-                );
-                last_report = Instant::now();
-                max_send_gap = Duration::ZERO;
-            }
-        }
-        let Some(why) = lost else {
-            session.send_control(Control::Stop);
-            break;
-        };
-
-        // The receiver went away (restarted, network change): keep trying.
-        println!("connection lost: {why}");
-        drop(session);
-        session = loop {
-            std::thread::sleep(Duration::from_secs(1));
-            // Keep the capture from piling up stale audio while waiting.
-            if let Some(c) = capture.as_mut() {
-                while c.buffered() >= Duration::from_millis(cfg.frame_ms as u64) {
-                    c.read(&mut pcm)?;
-                }
-            }
-            // A discovered receiver may come back at another address.
-            if !target_arg.as_deref().is_some_and(|a| a.contains(':')) {
-                if let Ok(remote::Resolved::Target(t)) =
-                    remote::resolve_target(target_arg.as_deref(), &trust, false)
-                {
-                    target = remote::Target { pin: None, ..t };
-                }
-            }
-            println!("reconnecting to {target}...");
-            match remote::connect_to(
-                &identity,
-                &mut trust,
-                &target,
-                &name,
-                None,
-                send_buffer,
-                wait_scan,
-            ) {
-                Ok(s) => {
-                    // Restart the tone clock, or it would burst out every frame
-                    // it "missed" while disconnected.
-                    ticker = Ticker::new(ticker.period);
-                    break s;
-                }
-                Err(e) => {
-                    if let Some(NetError::Rejected(_)) = e.downcast_ref::<NetError>() {
-                        return Err(e);
-                    }
-                    println!("  {e}");
-                }
-            }
-        };
-    }
-    println!("done: {total} frames, {dropped} dropped on purpose, {too_large} too large");
+        },
+    };
+    let opts = SenderOptions {
+        target,
+        pin,
+        name: remote::device_name(args)?,
+        source,
+        stream,
+        encoder: EncoderSettings {
+            bitrate: opt::<u32>(args, "--bitrate", 192)? * 1000,
+            expected_loss_pct: opt(args, "--expected-loss", 0)?,
+        },
+        min_bitrate: opt::<u32>(args, "--min-bitrate", 64)? * 1000,
+        adapt: !flag(args, "--no-adapt"),
+        // Media (music, video a player can sync) or live (games, calls):
+        // how much the receiver may buffer.
+        mode: opt(args, "--mode", "media".to_string())?.parse()?,
+        wait_scan: flag(args, "--qr"),
+        duration: (seconds > 0.0).then(|| Duration::from_secs_f32(seconds)),
+        // Simulated loss, to see the receiver's concealment at work.
+        loss: opt(args, "--loss", 0.0)?,
+        // Test aid: run the tone's clock fast (+) or slow (−).
+        clock_skew_ppm: opt(args, "--clock-skew-ppm", 0.0)?,
+    };
+    let (identity, mut trust) = remote::load_identity()?;
+    let mut terminal = remote::Terminal {
+        interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        source: description,
+    };
+    let summary =
+        echosync_sender::run(opts, &identity, &mut trust, &Controls::new(), &mut terminal)
+            .map_err(send_hint)?;
+    println!(
+        "done: {} frames, {} dropped on purpose, {} too large",
+        summary.frames, summary.dropped, summary.too_large
+    );
     Ok(())
+}
+
+/// Adds what to type to the sender's errors that need it.
+fn send_hint(e: echosync_sender::Error) -> Box<dyn std::error::Error> {
+    use echosync_sender::SendError;
+    let hint = match e.downcast_ref::<SendError>() {
+        Some(SendError::NoReceiver) => {
+            "; start `echosync receive` on the other device, or give its address"
+        }
+        Some(SendError::SeveralReceivers(_)) => "\npick one with `echosync send NAME`",
+        Some(SendError::PinRequired(_)) => {
+            ": pass --pin, or the link shown by `echosync receive`, or --qr to show a code \
+             for the receiver to scan"
+        }
+        Some(SendError::FrameTooLarge { max_frame_ms, .. }) => {
+            return format!("{e} (--frame-ms {max_frame_ms})").into()
+        }
+        _ => "",
+    };
+    format!("{e}{hint}").into()
 }
 
 /// Records the system output to a WAV file: checks capture without a network.

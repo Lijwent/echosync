@@ -35,6 +35,7 @@ too; add new ones the same way.
 | `crates/echosync-audio` | Capture (WASAPI loopback, PipeWire monitor) and playback (WASAPI, PipeWire, AAudio) |
 | `crates/echosync-net` | QUIC sessions (quinn), identity, PIN pairing (SPAKE2), pairing codes, mDNS |
 | `crates/echosync-receiver` | The receive loop as a library (CLI and Android app) |
+| `crates/echosync-sender` | The send loop as a library (CLI and desktop app): finding/pairing a receiver, capture, encoding, rate adaptation, reconnection |
 | `crates/echosync-ffi` | UniFFI bindings for the Android app; the phone's buffer limits |
 | `crates/echosync-cli` | `echosync send / receive / discover / devices / capture / compare / testsignal` |
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |
@@ -69,8 +70,11 @@ too; add new ones the same way.
   `dev.echosync.android`. Pairing is by QR code: the phone scans the
   sender's code (`echosync send --qr`). Real use is with the screen off;
   its Wi‑Fi then dozes (see ARCHITECTURE.md, "A phone with its screen off").
-- Other Linux VMs exist for network tests (same Hyper-V host, and one on
-  another machine on the LAN); ask the user for access details.
+- Other machines exist for network tests: Linux VMs on the same Hyper-V
+  host, and an Ubuntu VM with a desktop session and PipeWire on another
+  machine on the LAN (for the M5 lip-sync test). Their SSH names, addresses
+  and port forwards are not recorded here: if they are not already known
+  in the session, ask the user for them.
 
 ## Where things stand (2026-12-18)
 
