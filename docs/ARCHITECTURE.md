@@ -547,7 +547,7 @@ Rules:
   still to be measured (M2's 1-hour Wi‑Fi test).
 - **Across a real network (2026-12-17):** a third Ubuntu VM on another
   machine on the same LAN, reached through its host's port forward
-  (192.168.1.126:47000 → VM). RTT 4–10 ms; jitter 1–2 ms, but every minute
+  (host LAN address, port 47000 → VM). RTT 4–10 ms; jitter 1–2 ms, but every minute
   or two packets arrive 25–145 ms late at once. Results, 15 s test clip
   checked with `compare`:
   - Ubuntu → remote, Opus: SNR 25–26 dB, 1–6 glitches per run (the first
