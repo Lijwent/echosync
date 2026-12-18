@@ -668,7 +668,14 @@ away. In order:
    tests) failed 6 runs out of 6, at a different check each time, with
    the previous commit too. Its sender paces frames with sleeps, and a
    10 ms sleep there overshot by ~6 ms (median) and by up to 530 ms; no
-   steal time is reported. The test passes on the Windows VM.
+   steal time is reported. The test passes on the Windows VM. The cause
+   is the VM's environment, not EchoSync: only vCPUs 0–2 woke late
+   (p99 390–630 ms); vCPU 3 stayed within 9 ms, and a busy loop saw no
+   gap over 0.1 ms. Pinned to vCPU 3 (`taskset -c 3`), both mode tests
+   passed 3 runs out of 3. The host (VirtualBox on a Linux laptop, plugged
+   in, top performance profile, no sleep) is slow to wake an idle vCPU.
+   A real Linux machine where this happens would make playback through
+   EchoSync stutter too, so it is worth checking on other machines.
 4. **Per-app capture:** Windows process loopback
    (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, Windows 10 2004+,
    include or exclude a process tree); PipeWire: an "EchoSync" virtual sink
