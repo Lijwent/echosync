@@ -8,12 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
+
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -26,16 +25,11 @@ import dev.echosync.ffi.pairedDevices
 
 /**
  * Runs the Rust receiver as a foreground service, so it keeps playing with the
- * screen off. While running it holds:
- * - a Wi-Fi lock, against power-save delivering packets in bursts,
- * - a multicast lock, so mDNS queries from senders reach us,
- * - a partial wake lock, so the CPU keeps feeding the audio device.
+ * screen off (see [KeepAwake]).
  */
 class ReceiverService : Service(), ReceiverListener {
     private var receiver: Receiver? = null
-    private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
-    private var multicastLock: WifiManager.MulticastLock? = null
-    private var wakeLock: PowerManager.WakeLock? = null
+    private var awake: KeepAwake? = null
     private val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -61,7 +55,7 @@ class ReceiverService : Service(), ReceiverListener {
             this, NOTIFICATION_ID, notification("Waiting for a sender"),
             if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
         )
-        acquireLocks()
+        awake = KeepAwake(this, "receiver")
         ReceiverState.update {
             UiState(running = true, paired = pairedDevices(filesDir.absolutePath))
         }
@@ -96,7 +90,8 @@ class ReceiverService : Service(), ReceiverListener {
             it.close()
         }
         receiver = null
-        releaseLocks()
+        awake?.release()
+        awake = null
         ReceiverState.update { it.copy(running = false, sender = null, status = null, pin = null) }
         super.onDestroy()
     }
@@ -133,6 +128,11 @@ class ReceiverService : Service(), ReceiverListener {
             }
             is ReceiverEvent.Connected -> {
                 ReceiverState.update { it.copy(sender = event.name, message = null) }
+                // The device this phone sends to now sends here: its user
+                // reversed the direction.
+                if (Build.VERSION.SDK_INT >= 29 && SenderState.ui.value.fingerprint == event.fingerprint) {
+                    SenderService.stop(this)
+                }
                 notify("Playing from ${event.name}")
             }
             is ReceiverEvent.Disconnected -> {
@@ -160,35 +160,6 @@ class ReceiverService : Service(), ReceiverListener {
                 main.post { stopSelf() }
             }
         }
-    }
-
-    private fun acquireLocks() {
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        // Low-latency mode applies while the app is in the foreground with the
-        // screen on; high-performance mode keeps Wi-Fi power save off otherwise.
-        @Suppress("DEPRECATION")
-        val modes = buildList {
-            if (Build.VERSION.SDK_INT >= 29) add(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
-            add(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
-        }
-        wifiLocks = modes.map { mode ->
-            wifi.createWifiLock(mode, "echosync:wifi$mode").apply { setReferenceCounted(false); acquire() }
-        }
-        multicastLock = wifi.createMulticastLock("echosync:mdns").apply { setReferenceCounted(false); acquire() }
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "echosync:receiver").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-    }
-
-    private fun releaseLocks() {
-        wifiLocks.forEach { if (it.isHeld) it.release() }
-        wifiLocks = emptyList()
-        multicastLock?.let { if (it.isHeld) it.release() }
-        multicastLock = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
     }
 
     private fun notification(text: String): Notification {
@@ -226,13 +197,15 @@ class ReceiverService : Service(), ReceiverListener {
         const val ACTION_INVITE = "dev.echosync.android.INVITE"
         const val EXTRA_LINK = "link"
         const val EXTRA_RECORD_WAV = "record_wav"
-        const val PORT: UShort = 47000u
+        val PORT: UShort = BuildConfig.RECEIVER_PORT.toUShort()
         private const val CHANNEL_ID = "receiver"
         private const val NOTIFICATION_ID = 1
 
         /** The name the user gave the phone, else its model. */
         fun deviceName(context: Context): String =
-            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
-                ?.takeIf { it.isNotBlank() } ?: Build.MODEL
+            (Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+                ?.takeIf { it.isNotBlank() } ?: Build.MODEL) +
+                // The side-by-side test build runs next to the normal app.
+                (if (BuildConfig.APPLICATION_ID.endsWith(".test")) " (test)" else "")
     }
 }

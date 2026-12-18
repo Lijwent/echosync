@@ -3,6 +3,8 @@
 //! - **Capture (sender):** [`open_system_capture`] records what the machine is
 //!   playing: WASAPI loopback on Windows, the default sink's monitor through
 //!   PipeWire on Linux. Read it through [`CapturedStream`] (an `AudioSource`).
+//!   On Android the app captures (only Java code can) and pushes the audio in
+//!   through [`open_pushed_capture`].
 //! - **Playback (receiver):** [`open_system_playback`] opens the default
 //!   output: WASAPI on Windows, PipeWire on Linux. Write to it through
 //!   [`PlaybackStream`] (an `AudioSink`).
@@ -16,12 +18,9 @@
 
 mod apps;
 mod backend;
-mod devices;
-// No capture backend on Android yet (sending from Android is v2).
-#[cfg_attr(target_os = "android", allow(dead_code))]
 mod capture;
-#[cfg_attr(target_os = "android", allow(dead_code))]
 mod capture_stream;
+mod devices;
 mod playback;
 mod playback_stream;
 
@@ -35,7 +34,7 @@ mod wasapi;
 pub use apps::{list_apps, AudioApp};
 pub use backend::AudioError;
 pub use capture::{open_system_capture, CaptureConfig};
-pub use capture_stream::{CaptureStats, CapturedStream};
+pub use capture_stream::{open_pushed_capture, CaptureFeed, CaptureStats, CapturedStream};
 pub use devices::{list_outputs, OutputDevice};
 pub use playback::{
     open_null_playback, open_system_playback, open_tapped_null_playback, PlaybackConfig,

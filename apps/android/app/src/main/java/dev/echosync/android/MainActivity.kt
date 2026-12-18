@@ -3,6 +3,8 @@ package dev.echosync.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -53,6 +55,22 @@ class MainActivity : ComponentActivity() {
     /** A pairing link opened from another app, waiting for the user's OK. */
     private var linkToConfirm by mutableStateOf<String?>(null)
 
+    /** The device to send to, while Android asks for the permissions. */
+    private var sendTarget: String? = null
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) askToCapture()
+            else SenderState.update { it.copy(error = "Android files capturing this phone's sound under the microphone permission: sending needs it") }
+        }
+    private val captureConsent =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val (target, data) = sendTarget to result.data
+            sendTarget = null
+            if (Build.VERSION.SDK_INT >= 29 && result.resultCode == RESULT_OK && target != null && data != null) {
+                SenderService.start(this, target, data)
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -75,6 +93,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 Surface(Modifier.fillMaxSize()) {
                     val ui by ReceiverState.ui.collectAsStateWithLifecycle()
+                    val send by SenderState.ui.collectAsStateWithLifecycle()
                     var scanning by remember { mutableStateOf(false) }
                     val cameraPermission = rememberLauncherForActivityResult(
                         ActivityResultContracts.RequestPermission(),
@@ -91,6 +110,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Screen(
                             ui = ui,
+                            send = send,
                             name = ReceiverService.deviceName(this),
                             onStart = { startReceiver(null) },
                             onStop = { sendToService(ReceiverService.ACTION_STOP) },
@@ -102,6 +122,9 @@ class MainActivity : ComponentActivity() {
                                     cameraPermission.launch(Manifest.permission.CAMERA)
                                 }
                             },
+                            // Android 10: the first to let apps record others.
+                            onSend = if (Build.VERSION.SDK_INT >= 29) ::sendTo else null,
+                            onStopSending = ::stopSending,
                             onForget = { fp ->
                                 forgetDevice(filesDir.absolutePath, fp)
                                 ReceiverState.update { it.copy(paired = pairedDevices(filesDir.absolutePath)) }
@@ -142,14 +165,43 @@ class MainActivity : ComponentActivity() {
         if (ReceiverState.ui.value.running) startService(i) else ContextCompat.startForegroundService(this, i)
     }
 
+    /** Sends this phone's sound to a paired device, once Android's dialogs are answered. */
+    private fun sendTo(target: String) {
+        sendTarget = target
+        SenderState.update { it.copy(error = null) }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            askToCapture()
+        } else {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun askToCapture() {
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        captureConsent.launch(
+            // Android 14+ would otherwise offer to share a single app first.
+            if (Build.VERSION.SDK_INT >= 34) {
+                manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                manager.createScreenCaptureIntent()
+            },
+        )
+    }
+
+    private fun stopSending() {
+        if (Build.VERSION.SDK_INT >= 29) SenderService.stop(this)
+    }
+
     /**
      * Debug builds only, for automated tests over adb:
      * `am start -n dev.echosync.android/.MainActivity --ez start true [--es record_wav PATH]`
-     * and `--ez stop true`.
+     * and `--ez stop true`; `--es send_to NAME|HOST:PORT` and `--ez stop_sending true`.
      */
     private fun handleTestIntent(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent == null) return
         if (intent.getBooleanExtra("stop", false)) sendToService(ReceiverService.ACTION_STOP)
+        if (intent.getBooleanExtra("stop_sending", false)) stopSending()
+        intent.getStringExtra("send_to")?.let { if (Build.VERSION.SDK_INT >= 29) sendTo(it) }
         if (intent.getBooleanExtra("start", false)) {
             startReceiver(intent.getStringExtra(ReceiverService.EXTRA_RECORD_WAV))
         }
@@ -171,11 +223,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Screen(
     ui: UiState,
+    send: SendState,
     name: String,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onPair: () -> Unit,
     onScan: () -> Unit,
+    onSend: ((String) -> Unit)?,
+    onStopSending: () -> Unit,
     onForget: (String) -> Unit,
 ) {
     Column(
@@ -219,6 +274,9 @@ private fun Screen(
             }
         }
 
+        if (send.target != null) SendingCard(send, onStopSending)
+        send.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
         // Pairing with a phone is always the phone scanning. The PIN is for
         // when the camera cannot be used.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -241,9 +299,29 @@ private fun Screen(
                         Text(p.fingerprint, style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (onSend != null) {
+                        TextButton(
+                            onClick = { onSend(p.name) },
+                            enabled = send.target != p.name,
+                        ) { Text("Send") }
+                    }
                     TextButton(onClick = { onForget(p.fingerprint) }) { Text("Forget") }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SendingCard(send: SendState, onStop: () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (send.connected) "Sending to ${send.target}" else "Connecting to ${send.target}",
+                style = MaterialTheme.typography.titleLarge,
+            )
+            send.status?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Button(onClick = onStop) { Text("Stop sending") }
         }
     }
 }

@@ -601,7 +601,7 @@ Rules:
 | **M3 – Secure & discoverable** ✅ | QUIC transport ✅, mDNS ✅, PIN/QR pairing ✅, reconnection ✅, tested between Windows and Linux VMs ✅ | Zero-config pairing between two PCs |
 | **M4 – Android receiver** 🚧 | UniFFI bindings ✅, AAudio sink ✅, Compose UI ✅, foreground service ✅, QR pairing (phone scans the sender's code) ✅, `NsdManager` not needed (the Rust mDNS works with a `MulticastLock`), screen-off Wi‑Fi dozes located and covered ✅, media/live playback modes ✅, 1-hour screen-off soak in media mode ✅ (quiet network). Paused until M5 is done: holes longer than the 350 ms floor (475–547 ms seen on a busy evening network) still glitch once each, because the raised target is forgotten after ~1 min (keep it ~10 min?); the soak verdict should count drift at its limit as stuck only when the level is not converging | Phone plays PC audio with the screen off (90 s tone with the phone dozing: no loss) |
 | **M5 – Desktop app** | Tauri tray app, device picker, per-app capture (Win process loopback / PipeWire virtual sink), latency reporting so players keep video in sync (Linux), media/live playback modes, installers that open the firewall (see below) | Non-technical user can set it up in under a minute |
-| **v2** | Android as a sender, multiple receivers with synchronized playback, latency calibration | — |
+| **v2** | Android as a sender ✅ (done early, see "Pairing made simpler" in the M5 notes), multiple receivers with synchronized playback, latency calibration | — |
 | **Later: rooms** | Every sender connected to every receiver, a coordinator choosing where each sound plays (see below) | Music follows you between rooms with no re-pairing |
 
 **M5 plan (desktop app).** Windows builds are native (MSVC) on the Windows
@@ -749,10 +749,36 @@ away. In order:
    without a stream starting, PC → "phone", reversed (8 s tone: 0 concealed,
    0 underruns), and reversed back, on one pairing. A forgotten device that
    still trusted this PC was not paired again by 7 s of checks. A PIN
-   stopped working when its panel was closed. Limits: the phone app's
-   changes are not compiled or tried on a phone yet; the phone cannot send
-   (v2), only its pairing is ready for it; both PCs must have "Receive" on
-   to be reversed from either side.
+   stopped working when its panel was closed. Limit: both PCs must have
+   "Receive" on to be reversed from either side.
+   **The phone sends too** (2026-12-18). ✅ "Send" next to a paired device
+   in the phone app sends what the phone plays (Android 10+). Only Java code
+   can capture it (`AudioRecord` with a media projection), so the app pushes
+   the samples into `echosync-sender` (`open_pushed_capture`). Android asks
+   for the microphone permission once and for the capture each time. Tested
+   on the moto e22 (Android 12) over Wi‑Fi, to the CLI on the Ubuntu VM,
+   with a separate app playing the 15 s clip:
+   - What Android captures is clean: 48 kHz, no drift, SNR 68–70 dB, no
+     glitch. The level does not follow the phone's volume (peak 0.48 at 4 of
+     15). It comes in 20 ms bursts, which the receiver sees as 9–10 ms of
+     jitter.
+   - At the receiver: SNR 25 dB, 0–1 glitches, no device underrun, buffer
+     about 50 ms. This needs the receiver pinned to vCPU 3. Unpinned, the
+     VM's late wake-ups gave 142 ms of device underruns, 23 glitches and a
+     drift correction stuck at +2000 ppm. A sender with 10 ms packets did
+     not show this.
+   - Screen off, 110 s: nothing concealed, no underrun, SNR 25–27 dB, no
+     glitch except the player's own loop points. Reconnected 1.1 s after the
+     receiver restarted, still dozing.
+   - Reversal: when the device it sends to starts sending, the phone stops
+     capturing and plays (0 glitches, SNR 25–26 dB).
+   - Pairing: the code's link opened on the phone, confirmed on both sides,
+     paired and streamed. With a PC behind NAT, neither mDNS nor the
+     phone's report gets through: `pair` waits, `send HOST:PORT --qr` works.
+   Limits: the phone keeps playing the sound itself; apps can opt out of
+   capture. Not tried: scanning with the camera, Android 14+ (Android 15+
+   is said to end the capture when the phone locks), sending to the desktop
+   app's window.
 5. **Latency reporting and playback modes.** Video players keep lip sync
    the same way they do with Bluetooth headphones: the audio is the clock.
    The player asks the audio system how late its samples are heard and holds

@@ -1,6 +1,6 @@
 [package]
 name = "echosync-ffi"
-description = "EchoSync receiver for the mobile apps (UniFFI bindings: Kotlin on Android)"
+description = "EchoSync receiver and sender for the mobile apps (UniFFI bindings: Kotlin on Android)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,7 +25,11 @@ echosync-core = { workspace = true, features = ["opus"] }
 echosync-audio.workspace = true
 echosync-net.workspace = true
 echosync-receiver.workspace = true
+echosync-sender.workspace = true
 uniffi = "0.33.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -17,6 +17,12 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        // `-PsideBySide`: a test build that installs next to the normal app, with
+        // its own identity, pairings and receiver port.
+        val sideBySide = providers.gradleProperty("sideBySide").isPresent
+        if (sideBySide) applicationIdSuffix = ".test"
+        manifestPlaceholders["appLabel"] = if (sideBySide) "EchoSync test" else "@string/app_name"
+        buildConfigField("int", "RECEIVER_PORT", if (sideBySide) "47010" else "47000")
         ndk {
             // Phones, and the x86_64 emulator.
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -66,7 +72,7 @@ dependencies {
 // --- Rust: the receiver core (crates/echosync-ffi) -------------------------
 
 val workspace = rootDir.resolve("../..").canonicalFile
-val cargoPath = "${System.getProperty("user.home")}/.cargo/bin:${System.getenv("PATH")}"
+val cargoPath = "${System.getProperty("user.home")}/.cargo/bin${File.pathSeparator}${System.getenv("PATH")}"
 val ndkDir = androidComponents.sdkComponents.ndkDirectory
 val jniLibs = file("src/main/jniLibs")
 

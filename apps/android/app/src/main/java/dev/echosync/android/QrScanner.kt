@@ -117,7 +117,7 @@ fun QrScanner(onCode: (String) -> Unit, onCancel: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                "Point the camera at the code shown by echosync send on the PC",
+                "Choose \"Pair a device\" in EchoSync on the PC, and point the camera at its code",
                 color = Color.White, textAlign = TextAlign.Center,
             )
             hint?.let { Text(it, color = MaterialTheme.colorScheme.errorContainer, textAlign = TextAlign.Center) }

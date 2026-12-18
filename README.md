@@ -4,7 +4,7 @@
 
 Stream the audio your computer is playing to another device in real time.
 
-- **Senders:** Linux (PipeWire/PulseAudio monitor), Windows (WASAPI loopback)
+- **Senders:** Linux (PipeWire/PulseAudio monitor), Windows (WASAPI loopback), Android 10+ (playback capture)
 - **Receivers:** Linux, Windows, Android
 - Low latency (≤ 60 ms target on LAN), encrypted, zero-config discovery
 

@@ -35,6 +35,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Source {
     /// The system audio output (WASAPI loopback, PipeWire monitor).
     System(CaptureConfig),
+    /// A capture already running, in the stream's format (Android).
+    Captured(CapturedStream),
     /// A sine tone, paced by a timer.
     Tone { freq: f32 },
     /// A WAV file played once, paced by a timer.
@@ -337,6 +339,8 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SendError {
     NoReceiver,
+    /// No receiver of this name on the network, nor a known address.
+    NotFound(String),
     /// Several receivers and none picked: names and addresses.
     SeveralReceivers(Vec<(String, SocketAddr)>),
     /// The receiver needs a PIN and none can be asked for.
@@ -363,6 +367,9 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SendError::NoReceiver => write!(f, "no receiver found on the network"),
+            SendError::NotFound(name) => {
+                write!(f, "{name} was not found: is it receiving, on this network?")
+            }
             SendError::SeveralReceivers(found) => {
                 write!(f, "several receivers found:")?;
                 for (name, addr) in found {
@@ -512,6 +519,7 @@ pub fn run(
             channels: cfg.channels,
             ..config
         })?),
+        Source::Captured(stream) => Input::Capture(stream),
         Source::Tone { freq } => Input::Timed(
             Box::new(SineSource::new(cfg.sample_rate, cfg.channels, freq)),
             Ticker::new(tick),

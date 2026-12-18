@@ -47,6 +47,30 @@ impl CaptureWriter {
     }
 }
 
+/// Audio captured outside this crate, pushed in: on Android only Java code
+/// can capture what the phone plays. See [`open_pushed_capture`].
+pub struct CaptureFeed(CaptureWriter);
+
+impl CaptureFeed {
+    /// Adds captured audio (interleaved `f32`, in the stream's format).
+    /// Never blocks; what does not fit in the one-second buffer is lost.
+    pub fn push(&mut self, samples: &[Sample]) {
+        self.0.push(samples)
+    }
+
+    /// Ends the stream with this error, returned by the next read.
+    pub fn fail(&self, message: impl Into<String>) {
+        self.0.shared.fail(message)
+    }
+}
+
+/// A capture fed by the caller through the [`CaptureFeed`]. The stream ends
+/// when the feed is dropped.
+pub fn open_pushed_capture(config: CaptureConfig) -> (CaptureFeed, CapturedStream) {
+    let (writer, pending) = CapturedStream::channel(&config);
+    (CaptureFeed(writer), pending.finish(Box::new(())))
+}
+
 /// Statistics of a capture session, in samples per channel.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureStats {
@@ -257,6 +281,18 @@ mod tests {
         assert_eq!(&out[..], &input[20..]);
         assert_eq!(s.stats().captured, 20);
         assert_eq!(s.stats().silence_filled, 0);
+    }
+
+    #[test]
+    fn a_feed_is_read_back_and_ends_the_stream() {
+        let (mut feed, mut s) = open_pushed_capture(config());
+        feed.push(&[0.25; 20]);
+        let mut out = [0.0; 20];
+        s.read(&mut out).unwrap();
+        assert_eq!(out, [0.25; 20]);
+        feed.fail("the user stopped sharing");
+        let err = s.read(&mut out).unwrap_err();
+        assert!(err.to_string().contains("stopped sharing"), "{err}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # EchoSync for Android (milestone M4)
 
-Kotlin + Jetpack Compose receiver app. The Rust receive loop
-(`crates/echosync-receiver`) is built for `aarch64-linux-android` /
+Kotlin + Jetpack Compose app that plays a PC's sound, or sends the phone's.
+The Rust loops (`crates/echosync-receiver`, `crates/echosync-sender`) are built for `aarch64-linux-android` /
 `x86_64-linux-android` with `cargo-ndk` and exposed through UniFFI
 (`crates/echosync-ffi`, Kotlin package `dev.echosync.ffi`).
 
@@ -17,6 +17,12 @@ Done:
   Opening an `echosync://pair?…` link from another app (the system camera)
   asks for confirmation first. "Use a PIN instead" opens pairing by PIN;
   the phone no longer opens it by itself.
+
+- Sending (Android 10+): "Send" next to a paired device sends what the phone
+  plays. `SenderService` (foreground, `mediaProjection`) records other apps'
+  playback and pushes it into the Rust sender. Android asks for the microphone
+  permission once and for the capture each time. EchoSync's own playback is
+  left out. It stops when the device it sends to starts sending here.
 
 Still to do:
 - `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones
@@ -45,6 +51,20 @@ adb shell run-as dev.echosync.android cat files/out.wav > out.wav  # then `echos
 # Pair without the camera: a waiting `send --qr` prints its link; open it, then tap Pair.
 adb shell "am start -a android.intent.action.VIEW -d 'echosync://pair?fp=…&pin=…&name=…'"
 ```
+
+Sending, over adb (then accept Android's capture dialog on the screen):
+
+```bash
+adb shell am start -n dev.echosync.android/.MainActivity --es send_to NAME      # or HOST:PORT
+adb shell am start -n dev.echosync.android/.MainActivity --ez stop_sending true
+```
+
+**Next to the normal app.** An APK signed with another machine's debug key
+cannot replace the installed one, and uninstalling it loses its pairings.
+`./gradlew assembleDebug -PsideBySide` builds "EchoSync test"
+(`dev.echosync.android.test`), with its own identity, pairings and receiver
+port (47010). Its activity is
+`dev.echosync.android.test/dev.echosync.android.MainActivity`.
 
 On the test phone, logcat shows nothing from apps, not even `log -t`. Read the
 screen with `adb shell uiautomator dump` instead, or the receiver reports that
@@ -77,6 +97,22 @@ Build the Rust side for Android. API level 26 or later is required: `getifaddrs`
 ```bash
 cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release -p echosync-cli
 ```
+
+### Building on Windows
+
+Checked on the Windows VM (2026-12-18): JDK 21, the same SDK packages plus
+`cmake;4.1.2`, whose `bin` has the `ninja` that libopus needs. `sdkmanager.bat`
+splits package names at `;`: list them in a file and pass `--package_file`.
+The first build takes 6.5 min. From Git Bash:
+
+```bash
+export JAVA_HOME=... ANDROID_HOME=... CMAKE_GENERATOR=Ninja
+export PATH="$ANDROID_HOME/cmake/4.1.2/bin:$PATH"
+./gradlew.bat assembleDebug
+```
+
+The emulator does not run there: the VM has no nested virtualization, and with
+`-accel off` it hung or crashed before the kernel started.
 
 ### Emulator under WSL2
 
@@ -114,8 +150,8 @@ Hyper-V VMs or the LAN (and Windows `netsh portproxy` cannot forward UDP).
 This machine now runs WSL in mirrored mode (`networkingMode=mirrored` in
 `%UserProfile%\.wslconfig`) with a Hyper-V firewall rule for inbound UDP 47000
 (`New-NetFirewallHyperVRule ... -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
--Protocol UDP -LocalPorts 47000`). WSL then shares the host's LAN address
-(192.168.1.137), and all three test VMs reach it. Checked 2026-12-17 with the
+-Protocol UDP -LocalPorts 47000`). WSL then shares the host's LAN address,
+and all three test VMs reach it. Checked 2026-12-17 with the
 15 s test clip and `compare`:
 
 | Sender → receiver | Result |
@@ -153,7 +189,7 @@ Windows. The phone reaches a sender anywhere on the LAN directly; no relay is
 needed.
 
 **First phone checks (2026-12-18, moto e22, Android 12, arm64, Wi‑Fi).** After
-one connection over USB, `adb tcpip 5555` + `adb connect 192.168.1.172:5555`
+one connection over USB, `adb tcpip 5555` + `adb connect PHONE_IP:5555`
 moves adb to Wi‑Fi (a large `adb push` over the usbipd passthrough stalled and
 detached the device). The CLI, built with
 `cargo ndk -t arm64-v8a -P 26 build --release -p echosync-cli` and pushed to

@@ -527,7 +527,9 @@ dependencies = [
  "echosync-net",
  "echosync-proto",
  "echosync-receiver",
+ "echosync-sender",
  "libc",
+ "tempfile",
  "uniffi",
 ]
 

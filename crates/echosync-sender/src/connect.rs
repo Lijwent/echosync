@@ -183,7 +183,11 @@ pub(crate) fn resolve_target(
                         });
                         t
                     }
-                    None => Target::at(resolve_host(name)?, name.to_string(), None),
+                    None => {
+                        let addr = resolve_host(name)
+                            .map_err(|_| SendError::NotFound(name.to_string()))?;
+                        Target::at(addr, name.to_string(), None)
+                    }
                 },
             }
         }

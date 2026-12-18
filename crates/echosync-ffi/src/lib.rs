@@ -1,4 +1,5 @@
-//! The EchoSync receiver for the mobile apps, exposed through UniFFI.
+//! The EchoSync receiver and sender for the mobile apps, exposed through
+//! UniFFI. The sender is in [`sender`]; the rest is about the receiver.
 //!
 //! Kotlin starts a [`Receiver`] with a [`ReceiverConfig`] and a
 //! [`ReceiverListener`]; the receiver runs on its own thread (the same loop
@@ -15,6 +16,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+mod sender;
+pub use sender::{Sender, SenderConfig, SenderEvent, SenderListener, SenderStatus};
 
 uniffi::setup_scaffolding!();
 
@@ -388,8 +392,8 @@ fn convert(e: Event) -> Option<ReceiverEvent> {
     })
 }
 
-/// Runs the receive loop at audio priority, like Android's
-/// `THREAD_PRIORITY_AUDIO`: it feeds the device queue every few milliseconds.
+/// Runs the calling loop at audio priority, like Android's
+/// `THREAD_PRIORITY_AUDIO`: it has work every few milliseconds.
 fn raise_priority() {
     #[cfg(target_os = "android")]
     // SAFETY: plain syscalls on the current thread.
