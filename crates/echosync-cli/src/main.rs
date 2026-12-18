@@ -646,6 +646,13 @@ fn receive(args: &[String]) -> Result<()> {
             }
             remote::show_pairing(&pin, link.as_deref(), &fingerprint);
         }
+        Event::ScanAnnounced { sender, error: None } => {
+            println!("told {sender} its code was scanned; confirm there")
+        }
+        Event::ScanAnnounced {
+            sender,
+            error: Some(e),
+        } => println!("could not reach {sender} directly ({e}); it will find this receiver"),
         Event::Paired { name, fingerprint } => {
             println!(
                 "paired with {name} ({}); pairing closed",

@@ -109,6 +109,12 @@ pub enum ReceiverEvent {
         name: String,
         fingerprint: String,
     },
+    /// The sender of a scanned code was told (or not: `error`; it then
+    /// finds this phone itself within a few seconds).
+    ScanAnnounced {
+        sender: String,
+        error: Option<String>,
+    },
     Refused {
         address: String,
         reason: String,
@@ -318,6 +324,7 @@ fn convert(e: Event) -> Option<ReceiverEvent> {
             fingerprint: fingerprint.short(),
         },
         Event::PairingOpen { pin, link, retry } => ReceiverEvent::PairingOpen { pin, link, retry },
+        Event::ScanAnnounced { sender, error } => ReceiverEvent::ScanAnnounced { sender, error },
         Event::Paired { name, fingerprint } => ReceiverEvent::Paired {
             name,
             fingerprint: fingerprint.short(),

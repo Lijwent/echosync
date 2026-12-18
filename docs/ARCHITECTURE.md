@@ -442,14 +442,34 @@ Rules:
       web page could send it. Other senders still face the window's own
       PIN. Two wrong PINs spend the invite (the sender tries its current PIN,
       then the previous one).
-    - **Waiting without cost:** the sender keeps an mDNS browser open and,
-      once a second, sends every receiver it sees a `Hello` without a PIN
+    - **The receiver reports the scan:** while the code is shown, the sender
+      listens on a free UDP port (`listen_for_scans`), and the code carries
+      that address (`&at=IP:PORT`). After a scan, the receiver connects
+      there *from its own endpoint* (port 47000) and sends
+      `Control::Scanned { name }`; the sender answers `Welcome`
+      (`Listener::announce_scan`). Both sides check certificates: the
+      receiver only reports to the fingerprint in the code. The report also
+      tells the sender where the receiver listens: it is the connection's
+      source address. Measured over Wi-Fi: paired 0.1–0.2 s after the scan.
+    - **Fallback, checking:** the sender keeps an mDNS browser open and,
+      every 5 s, sends every receiver it sees a `Hello` without a PIN
       (`ConnectOptions::probe`). A receiver that did not scan the code
       answers `NotPaired`; that costs no PIN attempt, and the receiver logs
       the same refusal at most once every 30 s. A receiver that did answers
       `Reject(InviteReady)`. A paired receiver that comes online meanwhile
       is connected to directly. On a terminal, a typed PIN pairs with the
       only unpaired receiver around.
+    - **Firewalls:** these checks go out from the same endpoint the sender
+      listens on. A stateful host firewall (Windows) drops a report from a
+      receiver it has never seen, but lets it in as a reply once the sender
+      has sent a check to that receiver's port. With WSL in mirrored mode,
+      a report sent before the sender's first check to the phone was
+      dropped, and the next check paired them 1.3 s later. A report sent
+      after a check arrived at once. This is not a way around a firewall the
+      user configured: it is the firewall's ordinary rule for replies to
+      outgoing traffic. A receiver the sender cannot discover (another
+      subnet, a VM behind NAT) needs the sender's port open, which the M5
+      installer's rule for the program covers.
     - **Confirmation:** a receiver that answers `InviteReady` proves nothing
       yet. Anyone who saw the code could have scanned it, and pairing means
       the sender's audio goes to that receiver. So the sender asks "moto e22

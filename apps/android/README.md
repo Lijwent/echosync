@@ -205,3 +205,11 @@ virtual-scene camera showed only black in headless mode.
 showed its code straight away and watched the network. After the phone opened
 the code and the dialog was confirmed, the sender reported "moto e22
 (16c2-9f0a-…) scanned this device's code", paired and streamed.
+
+**Direct report.** The code now carries the sender's address. After the scan,
+the phone tells the sender itself, and the app says "Confirm on PC to finish
+pairing", or "Waiting for PC to find this phone" when the report did not get
+through. On WSL (mirrored), Windows dropped the report when it came before the
+sender had checked the phone (paired by the next 5 s check, 1.3 s later). It
+was let in when the sender had already checked the phone from that port:
+paired 0.17 s after tapping Pair.

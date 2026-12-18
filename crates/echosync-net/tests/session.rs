@@ -145,6 +145,7 @@ fn pair_through_a_scanned_invite() {
         }
         .into(),
         name: "test sender".into(),
+        addrs: vec![],
     };
     l.accept_invite(&Invite::parse(&invite.link()).unwrap());
 
@@ -177,6 +178,86 @@ fn pair_through_a_scanned_invite() {
     }
 }
 
+/// Waits for the listener's `ScanAnnounced` event.
+fn announced(l: &Listener) -> Option<String> {
+    wait_for(|| match l.try_event() {
+        Some(ListenerEvent::ScanAnnounced { error, .. }) => Some(error),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_receiver_reports_a_scan_to_the_sender() {
+    let (rid, l) = receiver(TrustStore::in_memory());
+    let sid = Identity::generate().unwrap();
+    let scans = listen_for_scans(&sid).unwrap();
+    let at: SocketAddr = format!("127.0.0.1:{}", scans.local_addr().port())
+        .parse()
+        .unwrap();
+    let invite = Invite {
+        fingerprint: sid.fingerprint,
+        pin: "246810".into(),
+        name: "test sender".into(),
+        addrs: vec![at],
+    };
+    l.accept_invite(&invite);
+    l.announce_scan(&invite);
+    assert_eq!(announced(&l), None);
+
+    // The sender hears who scanned, and from where: the receiver's own port.
+    let notice = wait_for(|| scans.try_notice());
+    assert_eq!(notice.fingerprint, rid.fingerprint);
+    assert_eq!(notice.name, "test receiver");
+    assert_eq!(notice.addr, l.local_addr());
+
+    // And pairs there, with the code's PIN, pinning the announced identity.
+    let mut trust = TrustStore::in_memory();
+    let o = ConnectOptions {
+        expected: Some(notice.fingerprint),
+        ..opts(Some(&invite.pin))
+    };
+    let s = connect(&sid, &mut trust, notice.addr, &o).unwrap();
+    assert!(s.peer().newly_paired);
+}
+
+#[test]
+fn a_scan_report_only_goes_to_the_sender_in_the_code() {
+    let (_rid, l) = receiver(TrustStore::in_memory());
+    let sid = Identity::generate().unwrap();
+    let impostor = Identity::generate().unwrap();
+    // Someone else listens at the address in the code.
+    let scans = listen_for_scans(&impostor).unwrap();
+    let invite = Invite {
+        fingerprint: sid.fingerprint,
+        pin: "246810".into(),
+        name: "test sender".into(),
+        addrs: vec![format!("127.0.0.1:{}", scans.local_addr().port())
+            .parse()
+            .unwrap()],
+    };
+    l.announce_scan(&invite);
+    let error = announced(&l).expect("must fail");
+    assert!(error.contains("mismatch"), "{error}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(scans.try_notice().is_none());
+}
+
+#[test]
+fn checks_can_go_out_from_the_scan_endpoint() {
+    let (_rid, l) = receiver(TrustStore::in_memory());
+    let sid = Identity::generate().unwrap();
+    let scans = listen_for_scans(&sid).unwrap();
+    let mut trust = TrustStore::in_memory();
+    let probe = ConnectOptions {
+        probe: true,
+        ..opts(None)
+    };
+    match scans.connect(&sid, &mut trust, l.local_addr(), &probe) {
+        Err(NetError::Rejected(RejectReason::NotPaired)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+}
+
 #[test]
 fn two_wrong_pins_spend_an_invite() {
     let (_rid, l) = receiver(TrustStore::in_memory());
@@ -187,6 +268,7 @@ fn two_wrong_pins_spend_an_invite() {
         fingerprint: sid.fingerprint,
         pin: "123456".into(),
         name: String::new(),
+        addrs: vec![],
     });
     // The sender's previous code, then the current one: still pairs.
     match connect(&sid, &mut trust, addr, &opts(Some("654321"))) {
@@ -204,6 +286,7 @@ fn two_wrong_pins_spend_an_invite() {
         fingerprint: sid.fingerprint,
         pin: "123456".into(),
         name: String::new(),
+        addrs: vec![],
     });
     for wrong in ["654321", "111111"] {
         match connect(&sid, &mut trust, addr, &opts(Some(wrong))) {

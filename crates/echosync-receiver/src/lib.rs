@@ -162,6 +162,12 @@ pub enum Event {
         name: String,
         fingerprint: Fingerprint,
     },
+    /// We told the sender of a scanned code that we scanned it (`error`:
+    /// why not; the sender still finds us itself, more slowly).
+    ScanAnnounced {
+        sender: String,
+        error: Option<String>,
+    },
     Refused {
         addr: SocketAddr,
         reason: String,
@@ -270,6 +276,7 @@ pub fn run(
         }
         if let Some(invite) = controls.invite.lock().unwrap().take() {
             listener.accept_invite(&invite);
+            listener.announce_scan(&invite);
         }
         while let Some(event) = listener.try_event() {
             match event {
@@ -301,6 +308,9 @@ pub fn run(
                     }
                 }
                 ListenerEvent::NewPin(pin) => on_event(pairing_event(pin, true)),
+                ListenerEvent::ScanAnnounced { sender, error } => {
+                    on_event(Event::ScanAnnounced { sender, error })
+                }
             }
         }
         if let Some(why) = session.as_ref().and_then(Session::closed) {

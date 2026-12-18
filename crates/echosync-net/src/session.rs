@@ -324,8 +324,32 @@ pub fn connect(
     addr: SocketAddr,
     opts: &ConnectOptions,
 ) -> Result<Session, NetError> {
+    let bind: SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let endpoint = {
+        let _guard = rt().enter();
+        quinn::Endpoint::client(bind)?
+    };
+    connect_via(endpoint, identity, trust, addr, opts)
+}
+
+fn connect_via(
+    endpoint: quinn::Endpoint,
+    identity: &Identity,
+    trust: &mut TrustStore,
+    addr: SocketAddr,
+    opts: &ConnectOptions,
+) -> Result<Session, NetError> {
     rt().block_on(async {
-        match timeout(opts.timeout, connect_inner(identity, trust, addr, opts)).await {
+        match timeout(
+            opts.timeout,
+            connect_inner(endpoint, identity, trust, addr, opts),
+        )
+        .await
+        {
             Ok(r) => r,
             Err(_) => Err(NetError::Timeout),
         }
@@ -333,20 +357,18 @@ pub fn connect(
 }
 
 async fn connect_inner(
+    endpoint: quinn::Endpoint,
     identity: &Identity,
     trust: &mut TrustStore,
     addr: SocketAddr,
     opts: &ConnectOptions,
 ) -> Result<Session, NetError> {
-    let bind: SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
-    } else {
-        "[::]:0".parse().unwrap()
-    };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(tls::client_config(identity, opts.send_buffer)?);
     let conn = endpoint
-        .connect(addr, "echosync")
+        .connect_with(
+            tls::client_config(identity, opts.send_buffer)?,
+            addr,
+            "echosync",
+        )
         .map_err(conn_err)?
         .await
         .map_err(conn_err)?;
@@ -442,6 +464,12 @@ pub enum ListenerEvent {
     Refused { addr: SocketAddr, reason: String },
     /// Too many wrong PINs: the pairing PIN changed.
     NewPin(String),
+    /// Outcome of [`Listener::announce_scan`]: `error` is `None` when the
+    /// sender got the news.
+    ScanAnnounced {
+        sender: String,
+        error: Option<String>,
+    },
 }
 
 struct PairingWindow {
@@ -494,7 +522,11 @@ impl Shared {
 pub struct Listener {
     endpoint: quinn::Endpoint,
     events: std_mpsc::Receiver<ListenerEvent>,
+    events_tx: std_mpsc::Sender<ListenerEvent>,
     shared: Arc<Mutex<Shared>>,
+    /// For connecting out to a sender that showed us its code.
+    client: quinn::ClientConfig,
+    name: String,
 }
 
 impl Listener {
@@ -526,6 +558,50 @@ impl Listener {
             pin: invite.pin.clone(),
             expires: std::time::Instant::now() + INVITE_LIFETIME,
             failures: 0,
+        });
+    }
+
+    /// Tells the sender of a scanned `invite` that we scanned it, at the
+    /// addresses in the code, from our own endpoint: the sender sees our real
+    /// address and port, and stateful firewalls on its side let it in when it
+    /// was already checking us from that port. Reports the outcome as
+    /// [`ListenerEvent::ScanAnnounced`]. Does nothing for a code without
+    /// addresses: the sender finds us itself.
+    pub fn announce_scan(&self, invite: &crate::Invite) {
+        if invite.addrs.is_empty() {
+            return;
+        }
+        let (ep, cfg, name, tx) = (
+            self.endpoint.clone(),
+            self.client.clone(),
+            self.name.clone(),
+            self.events_tx.clone(),
+        );
+        let invite = invite.clone();
+        rt().spawn(async move {
+            let mut error = String::from("no address");
+            for &addr in &invite.addrs {
+                match timeout(
+                    Duration::from_secs(3),
+                    announce(&ep, cfg.clone(), addr, invite.fingerprint, &name),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        let _ = tx.send(ListenerEvent::ScanAnnounced {
+                            sender: invite.name.clone(),
+                            error: None,
+                        });
+                        return;
+                    }
+                    Ok(Err(e)) => error = format!("{addr}: {e}"),
+                    Err(_) => error = format!("{addr}: no answer"),
+                }
+            }
+            let _ = tx.send(ListenerEvent::ScanAnnounced {
+                sender: invite.name.clone(),
+                error: Some(error),
+            });
         });
     }
 
@@ -564,12 +640,15 @@ pub fn listen(
 ) -> Result<Listener, NetError> {
     let _guard = rt().enter();
     let endpoint = quinn::Endpoint::server(tls::server_config(identity)?, opts.bind)?;
+    let client = tls::client_config(identity, tls::MAX_UDP_PAYLOAD * 2)?;
+    let name = opts.name.clone();
     let shared = Arc::new(Mutex::new(Shared {
         trust,
         pairing: None,
         invite: None,
     }));
     let (events_tx, events) = std_mpsc::channel();
+    let tx_keep = events_tx.clone();
     let ep = endpoint.clone();
     let our_fp = identity.fingerprint;
     let sh = shared.clone();
@@ -606,8 +685,146 @@ pub fn listen(
     Ok(Listener {
         endpoint,
         events,
+        events_tx: tx_keep,
         shared,
+        client,
+        name,
     })
+}
+
+/// One announcement: connect to the sender, check it is the one in the
+/// code, say we scanned it, wait for its acknowledgement.
+async fn announce(
+    ep: &quinn::Endpoint,
+    cfg: quinn::ClientConfig,
+    addr: SocketAddr,
+    expected: Fingerprint,
+    our_name: &str,
+) -> Result<(), NetError> {
+    let conn = ep
+        .connect_with(cfg, addr, "echosync")
+        .map_err(conn_err)?
+        .await
+        .map_err(conn_err)?;
+    let actual = tls::peer_fingerprint(&conn)?;
+    if actual != expected {
+        conn.close(CLOSE_REJECTED.into(), b"not the sender in the code");
+        return Err(NetError::FingerprintMismatch { expected, actual });
+    }
+    let (mut send, mut recv) = conn.open_bi().await.map_err(conn_err)?;
+    write_msg(
+        &mut send,
+        &Control::Scanned {
+            name: our_name.to_string(),
+        },
+    )
+    .await?;
+    let mut dec = ControlDecoder::new();
+    let reply = read_msg(&mut recv, &mut dec).await;
+    conn.close(CLOSE_NORMAL.into(), b"done");
+    match reply? {
+        Control::Welcome { .. } => Ok(()),
+        m => Err(unexpected(&m)),
+    }
+}
+
+/// A receiver saying it scanned our code (see [`Listener::announce_scan`]).
+#[derive(Debug, Clone)]
+pub struct ScanNotice {
+    pub name: String,
+    pub fingerprint: Fingerprint,
+    /// The receiver's own endpoint (it announces from there): where to
+    /// connect and pair.
+    pub addr: SocketAddr,
+}
+
+/// A sender's endpoint while its pairing code is shown: receivers that
+/// scanned the code report here, and the sender's checks on receivers go
+/// out from here too, so a stateful firewall on the sender lets a
+/// receiver's report in once the sender has contacted that receiver.
+pub struct ScanListener {
+    endpoint: quinn::Endpoint,
+    notices: std_mpsc::Receiver<ScanNotice>,
+}
+
+/// Starts a [`ScanListener`] on a free UDP port (IPv4).
+pub fn listen_for_scans(identity: &Identity) -> Result<ScanListener, NetError> {
+    let _guard = rt().enter();
+    let endpoint =
+        quinn::Endpoint::server(tls::server_config(identity)?, "0.0.0.0:0".parse().unwrap())?;
+    let (tx, notices) = std_mpsc::channel();
+    let ep = endpoint.clone();
+    rt().spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            if !is_local_address(incoming.remote_address().ip()) {
+                incoming.refuse();
+                continue;
+            }
+            let tx = tx.clone();
+            rt().spawn(async move {
+                let _ = timeout(STEP_TIMEOUT, async {
+                    let conn = incoming.await.map_err(conn_err)?;
+                    let fingerprint = tls::peer_fingerprint(&conn)?;
+                    let (mut send, mut recv) = conn.accept_bi().await.map_err(conn_err)?;
+                    let mut dec = ControlDecoder::new();
+                    if let Control::Scanned { name } = read_msg(&mut recv, &mut dec).await? {
+                        let _ = tx.send(ScanNotice {
+                            name: name.clone(),
+                            fingerprint,
+                            addr: conn.remote_address(),
+                        });
+                        write_msg(
+                            &mut send,
+                            &Control::Welcome {
+                                name,
+                                version: CONTROL_VERSION,
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
+                    conn.close(CLOSE_NORMAL.into(), b"noted");
+                    Ok::<(), NetError>(())
+                })
+                .await;
+            });
+        }
+    });
+    Ok(ScanListener { endpoint, notices })
+}
+
+impl ScanListener {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.endpoint.local_addr().expect("bound endpoint")
+    }
+
+    /// A receiver that reported a scan, if any arrived.
+    pub fn try_notice(&self) -> Option<ScanNotice> {
+        self.notices.try_recv().ok()
+    }
+
+    /// [`connect`], from this endpoint (IPv4 addresses only).
+    pub fn connect(
+        &self,
+        identity: &Identity,
+        trust: &mut TrustStore,
+        addr: SocketAddr,
+        opts: &ConnectOptions,
+    ) -> Result<Session, NetError> {
+        if !addr.is_ipv4() {
+            return Err(NetError::Connection(
+                "IPv6 address on an IPv4 endpoint".into(),
+            ));
+        }
+        connect_via(self.endpoint.clone(), identity, trust, addr, opts)
+    }
+}
+
+impl Drop for ScanListener {
+    fn drop(&mut self) {
+        self.endpoint.close(CLOSE_NORMAL.into(), b"code closed");
+    }
 }
 
 /// Tells the sender why, then closes.

@@ -20,9 +20,9 @@ pub use discovery::{advertise, browse, Advertisement, Browser, Discovered, SERVI
 pub use identity::{Fingerprint, Identity};
 pub use pairing::{normalize_pin, random_pin, PIN_DIGITS};
 pub use session::{
-    audio_send_buffer, connect, listen, ConnectOptions, DatagramError, LinkStats, ListenOptions,
-    Listener, ListenerEvent, PeerInfo, Session, INVITE_ATTEMPTS, INVITE_LIFETIME, MAX_PIN_FAILURES,
-    SEND_QUEUE_TARGET,
+    audio_send_buffer, connect, listen, listen_for_scans, ConnectOptions, DatagramError, LinkStats,
+    ListenOptions, Listener, ListenerEvent, PeerInfo, ScanListener, ScanNotice, Session,
+    INVITE_ATTEMPTS, INVITE_LIFETIME, MAX_PIN_FAILURES, SEND_QUEUE_TARGET,
 };
 pub use trust::{PeerRole, TrustStore, TrustedPeer};
 
@@ -154,27 +154,27 @@ pub struct Invite {
     pub fingerprint: Fingerprint,
     pub pin: String,
     pub name: String,
+    /// Where the sender waits for the receiver to say it scanned the code
+    /// (see [`listen_for_scans`]); empty if it only checks receivers itself.
+    pub addrs: Vec<std::net::SocketAddr>,
 }
 
 impl Invite {
     const PREFIX: &'static str = "echosync://pair?";
 
-    /// `echosync://pair?fp=HEX&pin=DIGITS&name=PERCENT-ENCODED`.
+    /// `echosync://pair?fp=HEX&pin=DIGITS&name=PERCENT-ENCODED[&at=IP:PORT]…`.
     pub fn link(&self) -> String {
-        let mut name = String::new();
-        for b in self.name.bytes() {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                name.push(b as char);
-            } else {
-                name += &format!("%{b:02X}");
-            }
-        }
-        format!(
-            "{}fp={}&pin={}&name={name}",
+        let mut link = format!(
+            "{}fp={}&pin={}&name={}",
             Self::PREFIX,
             self.fingerprint.to_hex(),
-            self.pin
-        )
+            self.pin,
+            percent_encode(&self.name)
+        );
+        for a in &self.addrs {
+            link += &format!("&at={}", percent_encode(&a.to_string()));
+        }
+        link
     }
 
     pub fn parse(link: &str) -> Result<Invite, NetError> {
@@ -183,12 +183,16 @@ impl Invite {
             .trim()
             .strip_prefix(Self::PREFIX)
             .ok_or_else(|| bad("prefix"))?;
-        let (mut fp, mut pin, mut name) = (None, None, String::new());
+        let (mut fp, mut pin, mut name, mut addrs) = (None, None, String::new(), Vec::new());
         for kv in query.split('&') {
             match kv.split_once('=') {
                 Some(("fp", v)) => fp = Some(v.parse()?),
                 Some(("pin", v)) => pin = Some(normalize_pin(v).ok_or_else(|| bad("PIN"))?),
                 Some(("name", v)) => name = percent_decode(v).ok_or_else(|| bad("name"))?,
+                Some(("at", v)) => {
+                    let a = percent_decode(v).and_then(|a| a.parse().ok());
+                    addrs.push(a.ok_or_else(|| bad("address"))?)
+                }
                 _ => {}
             }
         }
@@ -196,8 +200,21 @@ impl Invite {
             fingerprint: fp.ok_or_else(|| bad("no fingerprint"))?,
             pin: pin.ok_or_else(|| bad("no PIN"))?,
             name,
+            addrs,
         })
     }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -239,6 +256,10 @@ mod tests {
             fingerprint: "ab".repeat(32).parse().unwrap(),
             pin: "012345".into(),
             name: "Café PC & co".into(),
+            addrs: vec![
+                "192.168.1.20:53211".parse().unwrap(),
+                "[fd00::1]:53211".parse().unwrap(),
+            ],
         };
         let link = inv.link();
         assert!(link.starts_with("echosync://pair?fp=abab"), "{link}");
@@ -246,6 +267,12 @@ mod tests {
         assert_eq!(Invite::parse(&link).unwrap(), inv);
         assert!(Invite::parse("echosync://192.168.1.2:47000?fp=ab&pin=123456").is_err());
         assert!(Invite::parse("echosync://pair?pin=123456").is_err());
+        // Addresses are optional.
+        let bare = Invite {
+            addrs: vec![],
+            ..inv
+        };
+        assert_eq!(Invite::parse(&bare.link()).unwrap(), bare);
     }
 
     #[test]

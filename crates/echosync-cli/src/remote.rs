@@ -3,9 +3,9 @@
 
 use crate::{flag, opt, Result};
 use echosync_net::{
-    browse, config_dir, connect, default_device_name, normalize_pin, random_pin, Browser,
-    ConnectOptions, Discovered, Fingerprint, Identity, Invite, NetError, PeerRole, Session,
-    TrustStore, DEFAULT_PORT, TRUST_FILE,
+    browse, config_dir, connect, default_device_name, listen_for_scans, local_ip, normalize_pin,
+    random_pin, Browser, ConnectOptions, Discovered, Fingerprint, Identity, Invite, NetError,
+    PeerRole, ScanListener, ScanNotice, Session, TrustStore, DEFAULT_PORT, TRUST_FILE,
 };
 use echosync_proto::RejectReason;
 use std::io::{IsTerminal, Write};
@@ -288,25 +288,48 @@ const SCAN_WAIT: Duration = Duration::from_secs(600);
 /// period during which the previous code is still accepted.
 const CODE_LIFETIME: Duration = Duration::from_secs(300);
 
-/// The code `send` shows for a receiver to scan (its fingerprint, a PIN and
-/// its name). The PIN changes every [`CODE_LIFETIME`]; the previous one
-/// still pairs for one more period, in case it was scanned just before.
+/// How often receivers are checked while the code is shown. A receiver that
+/// scans the code normally reports it at once (to the address in the code);
+/// checking is the fallback for when it cannot reach us (a firewall, another
+/// subnet), so it need not be frequent.
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The code `send` shows for a receiver to scan: its fingerprint, a PIN, its
+/// name, and where it waits for the receiver's report ([`ScanListener`]).
+/// The PIN changes every [`CODE_LIFETIME`]; the previous one still pairs for
+/// one more period, in case it was scanned just before.
 struct PairingCode {
     fingerprint: Fingerprint,
     name: String,
     current: String,
     previous: Option<String>,
     shown: std::time::Instant,
+    /// `None` if it could not be opened: receivers are then only checked.
+    scans: Option<ScanListener>,
+    addrs: Vec<SocketAddr>,
 }
 
 impl PairingCode {
     fn new(id: &Identity, name: &str) -> Self {
+        let scans = match listen_for_scans(id) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                println!("note: receivers cannot report a scan directly ({e})");
+                None
+            }
+        };
+        let addrs = match (&scans, local_ip()) {
+            (Some(s), Some(ip)) => vec![SocketAddr::new(ip, s.local_addr().port())],
+            _ => Vec::new(),
+        };
         Self {
             fingerprint: id.fingerprint,
             name: name.to_string(),
             current: random_pin(),
             previous: None,
             shown: std::time::Instant::now(),
+            scans,
+            addrs,
         }
     }
 
@@ -315,6 +338,7 @@ impl PairingCode {
             fingerprint: self.fingerprint,
             pin: self.current.clone(),
             name: self.name.clone(),
+            addrs: self.addrs.clone(),
         }
     }
 
@@ -358,9 +382,14 @@ impl PairingCode {
     fn pins(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.current).chain(self.previous.as_ref())
     }
+
+    /// A receiver that reported scanning the code, if one did.
+    fn report(&self) -> Option<ScanNotice> {
+        self.scans.as_ref()?.try_notice()
+    }
 }
 
-/// What a probe ([`ConnectOptions::probe`]) learned about a receiver.
+/// What a check ([`ConnectOptions::probe`]) learned about a receiver.
 enum Probe {
     /// It scanned our code: pair now.
     Scanned,
@@ -370,11 +399,15 @@ enum Probe {
     Connected(Box<Session>),
 }
 
+/// Checks a receiver, from the code's endpoint when there is one: that
+/// contact is what lets the receiver's report back in through a stateful
+/// firewall on this machine.
 fn probe(
     id: &Identity,
     trust: &mut TrustStore,
     target: &Target,
     opts: &ConnectOptions,
+    code: &PairingCode,
 ) -> Result<Probe> {
     let probe = ConnectOptions {
         pin: None,
@@ -382,7 +415,7 @@ fn probe(
         timeout: Duration::from_secs(2),
         ..opts.clone()
     };
-    match connect_any(id, trust, target, &probe) {
+    match connect_any(id, trust, target, &probe, code.scans.as_ref()) {
         Err(NetError::Rejected(RejectReason::InviteReady)) => Ok(Probe::Scanned),
         Ok(s) => Ok(Probe::Connected(Box::new(s))),
         // Not scanned yet; a receiver that does not know codes; briefly
@@ -408,9 +441,10 @@ fn pair_scanned(
     for pin in code.pins() {
         let o = ConnectOptions {
             pin: Some(pin.clone()),
+            expected: target.expected,
             ..opts.clone()
         };
-        match connect_any(id, trust, target, &o) {
+        match connect_any(id, trust, target, &o, None) {
             Err(e @ NetError::Rejected(RejectReason::WrongPin)) => last = e,
             other => return other,
         }
@@ -434,12 +468,58 @@ fn confirm(question: &str, interactive: bool) -> Result<bool> {
     Ok(!answer.trim().to_ascii_lowercase().starts_with('n'))
 }
 
+/// A receiver scanned the code (it said so, or a check found out): asks the
+/// user, then pairs. `None` if turned down (added to `declined`) or failed.
+fn scanned_by(
+    id: &Identity,
+    trust: &mut TrustStore,
+    target: Target,
+    opts: &ConnectOptions,
+    code: &PairingCode,
+    interactive: bool,
+    declined: &mut Vec<Fingerprint>,
+) -> Result<Option<(Target, Session)>> {
+    let Some(fp) = target.expected else {
+        return Ok(None);
+    };
+    let question = format!(
+        "\n{} ({}) scanned this device's code. Pair with it?",
+        target.name,
+        fp.short()
+    );
+    if !confirm(&question, interactive)? {
+        println!("Not paired; still waiting for a scan.");
+        // Until the code changes: it still holds this one.
+        declined.push(fp);
+        return Ok(None);
+    }
+    match pair_scanned(id, trust, &target, opts, code) {
+        Ok(s) => Ok(Some((target, s))),
+        Err(e) => {
+            println!("pairing with {} failed: {e}", target.name);
+            Ok(None)
+        }
+    }
+}
+
+/// Where a receiver that reported a scan listens.
+fn reported_target(n: &ScanNotice) -> Target {
+    Target {
+        addr: n.addr,
+        alternates: Vec::new(),
+        name: n.name.clone(),
+        expected: Some(n.fingerprint),
+        pin: None,
+    }
+}
+
 /// `send` with no receiver to pick: shows our code right away and pairs
-/// with the receiver that scans it, after confirmation. Meanwhile it
-/// watches the network: any receiver that appears is checked once a second
-/// (which costs it no PIN attempt), and a paired one that appears is
-/// connected to directly. On a terminal, a PIN typed in pairs with the
-/// receiver showing it, when there is only one.
+/// with the receiver that scans it, after confirmation. The receiver
+/// normally reports the scan itself, to the address in the code. As a
+/// fallback, receivers on the network are checked every [`CHECK_INTERVAL`]
+/// (which costs them no PIN attempt); a paired one that appears is connected
+/// to directly. On a terminal, a PIN typed in pairs with the receiver
+/// showing it, when there is only one.
 pub fn pair_by_code(
     id: &Identity,
     trust: &mut TrustStore,
@@ -466,7 +546,7 @@ pub fn pair_by_code(
     let mut browser = Browser::start()?;
     let mut declined: Vec<Fingerprint> = Vec::new();
     let started = std::time::Instant::now();
-    let mut last_check = std::time::Instant::now() - Duration::from_secs(1);
+    let mut last_check = std::time::Instant::now() - CHECK_INTERVAL;
     loop {
         if code.refresh_if_due() {
             // A receiver turned down holds an old code: ask again if it
@@ -476,9 +556,8 @@ pub fn pair_by_code(
         if !interactive && started.elapsed() > SCAN_WAIT {
             return Err("no receiver scanned the code in time".into());
         }
-        // Wait for news from the network, at most until the next check.
-        let wait = Duration::from_secs(1).saturating_sub(last_check.elapsed());
-        browser.next(wait.min(Duration::from_millis(200)));
+        // Wait for news from the network; reports are looked at between.
+        browser.next(Duration::from_millis(100));
         if interactive {
             let typed = stdin_lines().lock().unwrap().try_recv();
             if let Ok(line) = typed {
@@ -487,7 +566,24 @@ pub fn pair_by_code(
                 }
             }
         }
-        if last_check.elapsed() < Duration::from_secs(1) {
+        while let Some(n) = code.report() {
+            if declined.contains(&n.fingerprint) {
+                continue;
+            }
+            let target = reported_target(&n);
+            if trust.is_trusted(&n.fingerprint, PeerRole::Receiver) {
+                if let Ok(s) = connect_any(id, trust, &target, &opts, None) {
+                    return Ok((target, s));
+                }
+                continue;
+            }
+            if let Some(r) =
+                scanned_by(id, trust, target, &opts, &code, interactive, &mut declined)?
+            {
+                return Ok(r);
+            }
+        }
+        if last_check.elapsed() < CHECK_INTERVAL {
             continue;
         }
         last_check = std::time::Instant::now();
@@ -499,33 +595,21 @@ pub fn pair_by_code(
             let mut target = discovered_target(&d);
             if is_paired(trust, &d) {
                 // A paired receiver came online: no pairing needed.
-                if let Ok(s) = connect_any(id, trust, &target, &opts) {
+                if let Ok(s) = connect_any(id, trust, &target, &opts, None) {
                     println!("found {}, paired before", target.name);
                     return Ok((target, s));
                 }
                 continue;
             }
-            match probe(id, trust, &target, &opts)? {
+            match probe(id, trust, &target, &opts, &code)? {
                 Probe::NotYet => {}
                 Probe::Connected(s) => return Ok((target, *s)),
                 Probe::Scanned => {
-                    let question = format!(
-                        "\n{} ({}) scanned this device's code. Pair with it?",
-                        target.name,
-                        fp.short()
-                    );
-                    if !confirm(&question, interactive)? {
-                        println!("Not paired; still waiting for a scan.");
-                        // Until the code changes: it still holds this one.
-                        declined.push(fp);
-                        continue;
-                    }
-                    match pair_scanned(id, trust, &target, &opts, &code) {
-                        Ok(s) => {
-                            target.expected = Some(fp);
-                            return Ok((target, s));
-                        }
-                        Err(e) => println!("pairing with {} failed: {e}", target.name),
+                    target.expected = Some(fp);
+                    if let Some(r) =
+                        scanned_by(id, trust, target, &opts, &code, interactive, &mut declined)?
+                    {
+                        return Ok(r);
                     }
                 }
             }
@@ -562,7 +646,7 @@ fn typed_pin(
         expected: d.fingerprint,
         ..opts.clone()
     };
-    match connect_any(id, trust, &target, &o) {
+    match connect_any(id, trust, &target, &o, None) {
         Ok(s) => Ok(Some((target, s))),
         Err(e) => {
             println!("{e}");
@@ -580,8 +664,8 @@ enum Waited {
 }
 
 /// For a chosen receiver that is not paired: waits for the PIN typed on the
-/// terminal (when `interactive`) or for that receiver to scan our code,
-/// checking once a second.
+/// terminal (when `interactive`) or for that receiver to scan our code (it
+/// reports the scan, or a check every [`CHECK_INTERVAL`] finds out).
 fn pin_or_scan(
     id: &Identity,
     trust: &mut TrustStore,
@@ -593,6 +677,13 @@ fn pin_or_scan(
     code.show();
     let lines = interactive.then(stdin_lines);
     let started = std::time::Instant::now();
+    let mut last_check = std::time::Instant::now() - CHECK_INTERVAL;
+    let is_target = |n: &ScanNotice| {
+        target.expected == Some(n.fingerprint)
+            || std::iter::once(&target.addr)
+                .chain(&target.alternates)
+                .any(|a| a.ip() == n.addr.ip())
+    };
     loop {
         if interactive {
             print!("Enter the PIN shown on {}, or scan the code: ", target.name);
@@ -600,7 +691,8 @@ fn pin_or_scan(
         }
         // One prompt per typed line; checks run in between.
         loop {
-            match lines.map(|l| l.lock().unwrap().recv_timeout(Duration::from_secs(1))) {
+            let tick = Duration::from_millis(200);
+            match lines.map(|l| l.lock().unwrap().recv_timeout(tick)) {
                 Some(Ok(line)) => match normalize_pin(&line) {
                     Some(p) => return Ok(Waited::Pin(p)),
                     None => {
@@ -612,21 +704,31 @@ fn pin_or_scan(
                     return Err("no PIN entered".into())
                 }
                 Some(Err(_)) => {}
-                None => std::thread::sleep(Duration::from_secs(1)),
+                None => std::thread::sleep(tick),
             }
             code.refresh_if_due();
-            match probe(id, trust, target, opts)? {
-                Probe::NotYet => {}
-                Probe::Connected(s) => return Ok(Waited::Connected(s)),
-                // The receiver the user picked: no need to confirm.
-                Probe::Scanned => {
-                    if interactive {
-                        println!();
-                    }
-                    println!("{} scanned the code; pairing...", target.name);
-                    let s = pair_scanned(id, trust, target, opts, code)?;
-                    return Ok(Waited::Connected(Box::new(s)));
+            // The receiver the user picked: no need to confirm.
+            let mut scanned = None;
+            while let Some(n) = code.report() {
+                if is_target(&n) {
+                    scanned = Some(reported_target(&n));
                 }
+            }
+            if scanned.is_none() && last_check.elapsed() >= CHECK_INTERVAL {
+                last_check = std::time::Instant::now();
+                match probe(id, trust, target, opts, code)? {
+                    Probe::NotYet => {}
+                    Probe::Connected(s) => return Ok(Waited::Connected(s)),
+                    Probe::Scanned => scanned = Some(target.clone()),
+                }
+            }
+            if let Some(t) = scanned {
+                if interactive {
+                    println!();
+                }
+                println!("{} scanned the code; pairing...", target.name);
+                let s = pair_scanned(id, trust, &t, opts, code)?;
+                return Ok(Waited::Connected(Box::new(s)));
             }
             if !interactive && started.elapsed() > SCAN_WAIT {
                 return Err("the code was not scanned in time".into());
@@ -635,17 +737,23 @@ fn pin_or_scan(
     }
 }
 
-/// Tries each address of `target` until one answers.
+/// Tries each address of `target` until one answers; from `via`'s endpoint
+/// when given (IPv4 only), else from a fresh one.
 fn connect_any(
     id: &Identity,
     trust: &mut TrustStore,
     target: &Target,
     opts: &ConnectOptions,
+    via: Option<&ScanListener>,
 ) -> std::result::Result<Session, NetError> {
     let addrs = std::iter::once(target.addr).chain(target.alternates.iter().copied());
     let mut last = NetError::Timeout;
     for addr in addrs {
-        match connect(id, trust, addr, opts) {
+        let r = match via {
+            Some(v) if addr.is_ipv4() => v.connect(id, trust, addr, opts),
+            _ => connect(id, trust, addr, opts),
+        };
+        match r {
             Err(e @ (NetError::Connection(_) | NetError::Timeout)) => last = e,
             other => return other,
         }
@@ -676,10 +784,11 @@ pub fn connect_to(
         timeout: Duration::from_secs(4),
         send_buffer,
     };
-    let mut code = PairingCode::new(id, our_name);
+    // Opened (with its endpoint) only if the receiver turns out unpaired.
+    let mut code: Option<PairingCode> = None;
     let can_wait = interactive || wait_scan;
     loop {
-        match connect_any(id, trust, target, &opts) {
+        match connect_any(id, trust, target, &opts, None) {
             Ok(s) => return Ok(s),
             Err(NetError::PinRequired { .. })
             | Err(NetError::Rejected(RejectReason::NotPaired))
@@ -689,7 +798,8 @@ pub fn connect_to(
                     "{} ({}) is not paired with this device yet.",
                     target.name, target.addr
                 );
-                match pin_or_scan(id, trust, target, &opts, &mut code, interactive)? {
+                let code = code.get_or_insert_with(|| PairingCode::new(id, our_name));
+                match pin_or_scan(id, trust, target, &opts, code, interactive)? {
                     Waited::Pin(p) => opts.pin = Some(p),
                     Waited::Connected(s) => return Ok(*s),
                 }
@@ -699,7 +809,8 @@ pub fn connect_to(
             )) if interactive => {
                 println!("{r}");
                 opts.pin = None;
-                match pin_or_scan(id, trust, target, &opts, &mut code, interactive)? {
+                let code = code.get_or_insert_with(|| PairingCode::new(id, our_name));
+                match pin_or_scan(id, trust, target, &opts, code, interactive)? {
                     Waited::Pin(p) => opts.pin = Some(p),
                     Waited::Connected(s) => return Ok(*s),
                 }

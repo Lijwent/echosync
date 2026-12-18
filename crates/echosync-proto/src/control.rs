@@ -55,6 +55,13 @@ pub enum Control {
     Report(ReceiverReport),
     /// The sender is ending the stream on purpose.
     Stop,
+    /// Receiver → sender, on a connection the *receiver* opens to the
+    /// address in the sender's pairing code: "I scanned your code". The
+    /// sender answers `Welcome`, asks its user, then connects and pairs as
+    /// usual. Only a notice: pairing still needs the code's PIN.
+    Scanned {
+        name: String,
+    },
 }
 
 /// Why a receiver refused a connection.

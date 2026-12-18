@@ -85,7 +85,7 @@ class ReceiverService : Service(), ReceiverListener {
         ReceiverState.update {
             it.copy(
                 message = if (name == null) "That is not an EchoSync pairing code"
-                else "Pairing with $name: it connects within a few seconds",
+                else "Pairing with $name...",
             )
         }
     }
@@ -120,6 +120,12 @@ class ReceiverService : Service(), ReceiverListener {
                 it.copy(
                     pin = null, link = null, message = "Paired with ${event.name}",
                     paired = pairedSenders(filesDir.absolutePath),
+                )
+            }
+            is ReceiverEvent.ScanAnnounced -> ReceiverState.update {
+                it.copy(
+                    message = if (event.error == null) "Confirm on ${event.sender} to finish pairing"
+                    else "Waiting for ${event.sender} to find this phone",
                 )
             }
             is ReceiverEvent.Refused -> ReceiverState.update {
