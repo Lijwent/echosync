@@ -198,6 +198,43 @@ fn set_port(app: AppHandle, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// The volume received audio plays at here, in percent. `save`: the slider
+/// was let go.
+#[tauri::command]
+fn set_volume(app: AppHandle, percent: u8, save: bool) {
+    let percent = percent.min(100);
+    if save {
+        save_settings(&app, |s| s.volume = percent);
+    }
+    if let Some(r) = &app.state::<App>().lock().receiver {
+        r.controls.set_volume(percent);
+    }
+}
+
+/// The volume of the device sent to. It answers with what it became.
+#[tauri::command]
+fn set_receiver_volume(app: AppHandle, percent: u8) {
+    if let Some(s) = &app.state::<App>().lock().sender {
+        s.controls.set_volume(percent);
+    }
+}
+
+/// A media key for the player on the device playing here.
+#[tauri::command]
+fn media_key(app: AppHandle, key: String) {
+    use echosync_proto::PlayerCommand;
+    let command = match key.as_str() {
+        "play" => PlayerCommand::Play,
+        "pause" => PlayerCommand::Pause,
+        "next" => PlayerCommand::Next,
+        "previous" => PlayerCommand::Previous,
+        _ => return,
+    };
+    if let Some(r) = &app.state::<App>().lock().receiver {
+        r.controls.player(command);
+    }
+}
+
 /// The audio outputs, for "Capture from" and "Play to".
 #[tauri::command]
 fn list_outputs() -> Result<Vec<Value>, String> {
@@ -390,6 +427,9 @@ fn main() {
             stop_receiving,
             set_receive_on_start,
             set_port,
+            set_volume,
+            set_receiver_volume,
+            media_key,
             list_outputs,
             list_apps,
             set_capture,

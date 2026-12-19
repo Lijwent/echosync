@@ -33,6 +33,8 @@ pub enum SenderEvent {
         /// The receiver's short ID.
         fingerprint: String,
     },
+    /// The receiver's volume, in percent: after connecting, and whenever it
+    Volume { percent: u8 },
     /// The receiver went away; reconnecting.
     ConnectionLost { reason: String },
     /// Once per second while streaming.
@@ -115,6 +117,11 @@ impl Sender {
             .push(&samples);
     }
 
+    /// Sets the receiver's volume; [`SenderEvent::Volume`] follows.
+    pub fn set_volume(&self, percent: u8) {
+        self.controls.set_volume(percent);
+    }
+
     /// Ends the sender, without waiting: [`SenderEvent::Stopped`] follows
     /// (within a frame while streaming, a few seconds while connecting).
     pub fn stop(&self) {
@@ -180,6 +187,7 @@ impl Host for Phone {
                 address: addr.to_string(),
                 fingerprint: fingerprint.short(),
             },
+            Event::Volume(percent) => SenderEvent::Volume { percent },
             Event::ConnectionLost(reason) => SenderEvent::ConnectionLost { reason },
             Event::Stats(s) => SenderEvent::Status {
                 status: SenderStatus {

@@ -23,6 +23,11 @@ Done:
   playback and pushes it into the Rust sender. Android asks for the microphone
   permission once and for the capture each time. EchoSync's own playback is
   left out. It stops when the device it sends to starts sending here.
+- Remote control (`RemoteControl.kt`): while a computer sends, its media
+  player shows as a media session of the phone (notification, lock screen,
+  headphone buttons) and as a card in the app. The phone's media volume is
+  shown on the computer and can be set from there; while sending, the app
+  has a slider for the other device's volume.
 - Settings: the UDP port to receive on, and "Start when the app opens"
   (receives, or sends to the same device, whichever was last).
 

@@ -909,6 +909,10 @@ away. In order:
      post-install script only where that firewall is active. Tried with
      stand-ins for both programs: an upgrade leaves the rules alone, a
      removal takes them out.
+   - *AppImage* (88 MB): starts, listens and plays through the system's
+     PipeWire (its library is not bundled, which is right). Where the
+     desktop portal does not answer (a login without a desktop), GTK waits
+     about 30 s for it before any window opens.
    - *"Start EchoSync when you sign in"* starts it in the tray.
    - *Left for a person* (administrator prompt, root): running the
      installers. See `docs/OPEN-QUESTIONS.md`.
@@ -916,6 +920,33 @@ away. In order:
    the code, and play, in under a minute. On the Ubuntu VM, a video in mpv
    and in Firefox stays in lip sync on the phone with its screen off, in
    media mode (by eye, or with a clap/flash test clip).
+
+**Remote control, as built** (2026-12-19). What a pair of Bluetooth
+headphones can do, between two devices:
+
+- *Protocol (still v4):* `NowPlaying` (sender → receiver: app, title,
+  artist, playing, which keys work), `Player` (receiver → sender: play,
+  pause, toggle, next, previous) and `Volume` (the receiver's, in percent:
+  it reports it, the sender may set it).
+- *Sender:* a thread asks the players once a second (`echosync-media`) and
+  right after a key. It keeps to the player shown last until another one
+  plays, so one paused from the phone can be resumed from it. With "only one
+  app", only that app's player counts. "Play" to a playing player does
+  nothing: the keys are not toggles unless the key is.
+- *Phone as receiver:* a `MediaSession` shows the PC's player as one of the
+  phone's own: lock screen, notification, headphone buttons, the app's
+  screen. Unplugging headphones pauses the PC's player. The volume is the
+  phone's media volume.
+- *Computer as receiver:* EchoSync registers as a player there
+  (`echosync_media::Session`: system media transport controls, MPRIS), so
+  the keyboard's media keys reach the sender. It has its own volume, kept in
+  the settings: cubic curve, ramped over a frame, samples untouched at 100 %.
+- *Measured:* Windows with a page playing in Edge → moto e22, keys sent as
+  the system sends headphone buttons: the player reacts in 30–80 ms (420 ms
+  for the single headset button: Android waits for a double press), the new
+  title is on the phone 0.5 s later. Same with the screen off. The phone's
+  volume key shows on the PC after 65 ms. Also checked: Windows → Windows
+  and Windows → Ubuntu. Not tried: real Bluetooth headphones.
 
 The tray app is also where the coordinator of the rooms idea would live
 later, using the control stream described there.

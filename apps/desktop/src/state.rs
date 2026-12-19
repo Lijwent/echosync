@@ -1,7 +1,7 @@
 //! What the app knows: its settings, what runs, and the receivers around.
 
 use echosync_net::{Fingerprint, Identity, TrustStore, TrustedPeer, TRUST_FILE};
-use echosync_proto::PlaybackMode;
+use echosync_proto::{NowPlaying, PlaybackMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ pub struct Settings {
     pub playback_device: Option<String>,
     /// UDP port this PC receives on. Others learn it from the network.
     pub port: u16,
+    /// Volume of received audio, in percent (on top of the output's own).
+    pub volume: u8,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             capture_app: None,
             playback_device: None,
             port: echosync_net::DEFAULT_PORT,
+            volume: 100,
         }
     }
 }
@@ -98,6 +101,8 @@ pub struct SenderRun {
     pub pairing: bool,
     /// The playback mode asked for last.
     pub mode: PlaybackMode,
+    /// The receiver's volume, in percent, once it said.
+    pub volume: Option<u8>,
 }
 
 /// "Pair a device" (see `pairing.rs`).
@@ -112,6 +117,8 @@ pub struct ReceiverRun {
     pub controls: Arc<echosync_receiver::Controls>,
     /// The sender playing, if any.
     pub playing: Option<(String, Fingerprint)>,
+    /// What its media player plays.
+    pub player: Option<NowPlaying>,
 }
 
 /// A receiver seen on the network.
@@ -258,6 +265,16 @@ impl App {
             "receiving": inner.receiver.is_some(),
             "firewall": inner.firewall,
             "playingFrom": inner.receiver.as_ref().and_then(|r| r.playing.as_ref()).map(|p| &p.0),
+            "player": inner.receiver.as_ref().and_then(|r| r.player.as_ref()).map(|p| json!({
+                "app": p.app,
+                "title": p.title,
+                "artist": p.artist,
+                "playing": p.playing,
+                "canPlayPause": p.can_play_pause,
+                "canNext": p.can_next,
+                "canPrevious": p.can_previous,
+            })),
+            "receiverVolume": inner.sender.as_ref().and_then(|s| s.volume),
             "pairing": inner.pairing.is_some(),
             "receivers": receivers,
             "paired": paired,
@@ -283,6 +300,7 @@ mod tests {
             capture_app: Some("firefox.exe".into()),
             playback_device: None,
             port: 47123,
+            volume: 40,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

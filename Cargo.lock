@@ -740,6 +740,7 @@ version = "0.1.0"
 dependencies = [
  "echosync-audio",
  "echosync-core",
+ "echosync-media",
  "echosync-net",
  "echosync-proto",
 ]

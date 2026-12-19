@@ -96,6 +96,16 @@ button.primary.stop { background: var(--card); color: var(--text); border-color:
 .segmented button + button { border-left: 1px solid var(--line); }
 .segmented button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
+.volume { margin: 12px 0 0; }
+.volume input[type="range"] { flex: 1; padding: 0; border: 0; accent-color: var(--accent); }
+.volume output { width: 46px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.player { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.player .name { flex: 1; min-width: 0; }
+.player .name > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.icon { width: 36px; height: 36px; padding: 6px; flex: none; }
+button.icon svg { width: 100%; height: 100%; display: block; fill: currentColor; }
+
 .pill {
   font-size: 12px;
   padding: 2px 9px;

@@ -199,6 +199,7 @@ impl Host for Terminal {
                 bitrate.map_or(String::new(), |b| format!(", {} kbps target", b / 1000))
             ),
             Event::Mode(m) => println!("mode: {}", m.as_str()),
+            Event::Volume(v) => println!("receiver volume: {v} %"),
             Event::Adapted { loss_pct, settings } => println!(
                 "adapt: loss {loss_pct:.1}% -> bitrate {} kbps, expected loss {}%",
                 settings.bitrate / 1000,

@@ -37,7 +37,7 @@ too; add new ones the same way.
 | `crates/echosync-net` | QUIC sessions (quinn), identity, PIN pairing (SPAKE2), pairing codes, mDNS |
 | `crates/echosync-receiver` | The receive loop as a library (CLI and Android app) |
 | `crates/echosync-sender` | The send loop as a library (CLI and desktop app): finding/pairing a receiver, capture, encoding, rate adaptation, reconnection |
-| `crates/echosync-media` | The media players running here (Windows media sessions, MPRIS): what plays, play/pause/next/previous |
+| `crates/echosync-media` | Media players: those running here (Windows media sessions, MPRIS): what plays, play/pause/next/previous; and EchoSync shown as one, for media keys at a receiver |
 | `crates/echosync-ffi` | UniFFI bindings for the Android app; the phone's buffer limits |
 | `crates/echosync-cli` | `echosync send / receive / pair / discover / devices / capture / compare / testsignal` |
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |

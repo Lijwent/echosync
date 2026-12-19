@@ -5,8 +5,9 @@ use crate::sending::changed;
 use crate::state::{App, ReceiverRun};
 use crate::{pairing, sending};
 use echosync_audio::{open_system_playback, PlaybackConfig};
+use echosync_media::{Key, Player, Session};
 use echosync_net::{Fingerprint, Invite};
-use echosync_proto::StreamConfig;
+use echosync_proto::{NowPlaying, PlayerCommand, StreamConfig};
 use echosync_receiver::{Controls, Event, PairAtStart, ReceiverOptions};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ pub fn start(app: &AppHandle) {
     let id = inner.next_id();
     let device = inner.settings.playback_device.clone();
     let port = inner.settings.port;
+    let volume = inner.settings.volume;
     let controls = Arc::new(Controls::new());
     let finished = Arc::new(AtomicBool::new(false));
     let previous = inner.last_receiver.replace(finished.clone());
@@ -34,6 +36,7 @@ pub fn start(app: &AppHandle) {
         id,
         controls: controls.clone(),
         playing: None,
+        player: None,
     });
     // The pairing panel is open: now there is a PIN to show, too.
     if inner.pairing.is_some() {
@@ -61,8 +64,10 @@ pub fn start(app: &AppHandle) {
                 name: state.name.clone(),
                 // Pairing has its own button, with a code for the phone.
                 pair: PairAtStart::Never,
+                volume: Some(volume),
                 ..ReceiverOptions::default()
             };
+            let mut keys = MediaKeys::new(controls.clone());
             let cfg = StreamConfig::default();
             let result = (|| -> Result<(), String> {
                 let trust = state.trust()?;
@@ -73,7 +78,7 @@ pub fn start(app: &AppHandle) {
                     ..PlaybackConfig::default()
                 })
                 .map_err(|e| format!("cannot open the audio output: {e}"))?;
-                let mut on_event = |e: Event| on_event(&app2, id, e);
+                let mut on_event = |e: Event| on_event(&app2, id, &mut keys, e);
                 echosync_receiver::run(
                     &opts,
                     &state.identity,
@@ -177,6 +182,7 @@ fn set_playing(app: &AppHandle, id: u64, from: Option<(String, Fingerprint)>) {
     }
     if let Some(r) = inner.receiver.as_mut().filter(|r| r.id == id) {
         r.playing = from;
+        r.player = None;
     }
     drop(inner);
     if reversed {
@@ -185,12 +191,83 @@ fn set_playing(app: &AppHandle, id: u64, from: Option<(String, Fingerprint)>) {
     changed(app);
 }
 
-fn on_event(app: &AppHandle, id: u64, event: Event) {
+/// This PC's media keys, for the sender's player: EchoSync shows itself to
+/// the system as that player while there is one.
+struct MediaKeys {
+    controls: Arc<Controls>,
+    /// Made when first needed; without it, the window's buttons still work.
+    session: Option<Session>,
+    failed: bool,
+}
+
+impl MediaKeys {
+    fn new(controls: Arc<Controls>) -> Self {
+        Self {
+            controls,
+            session: None,
+            failed: false,
+        }
+    }
+
+    fn show(&mut self, now: Option<&NowPlaying>, sender: &str) {
+        if self.session.is_none() && now.is_some() && !self.failed {
+            let controls = self.controls.clone();
+            let session = Session::new(move |key| {
+                controls.player(match key {
+                    Key::Play => PlayerCommand::Play,
+                    Key::Pause => PlayerCommand::Pause,
+                    Key::PlayPause => PlayerCommand::PlayPause,
+                    Key::Next => PlayerCommand::Next,
+                    Key::Previous => PlayerCommand::Previous,
+                })
+            });
+            self.failed = session.is_err();
+            self.session = session.ok();
+        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let or = |text: &str, other: &str| if text.is_empty() { other } else { text }.to_string();
+        let player = now.map(|p| Player {
+            title: or(&p.title, &p.app),
+            artist: or(&p.artist, sender),
+            playing: p.playing,
+            can_play_pause: p.can_play_pause,
+            can_next: p.can_next,
+            can_previous: p.can_previous,
+            ..Player::default()
+        });
+        let _ = session.show(player.as_ref());
+    }
+}
+
+fn on_event(app: &AppHandle, id: u64, keys: &mut MediaKeys, event: Event) {
     match &event {
         Event::Connected {
             name, fingerprint, ..
-        } => set_playing(app, id, Some((name.clone(), *fingerprint))),
-        Event::Disconnected(_) => set_playing(app, id, None),
+        } => {
+            keys.show(None, name);
+            set_playing(app, id, Some((name.clone(), *fingerprint)))
+        }
+        Event::Disconnected(_) => {
+            keys.show(None, "");
+            set_playing(app, id, None)
+        }
+        Event::NowPlaying(now) => {
+            let state = app.state::<App>();
+            let mut inner = state.lock();
+            if let Some(r) = inner.receiver.as_mut().filter(|r| r.id == id) {
+                r.player = now.clone();
+                let sender = r.playing.as_ref().map(|(n, _)| n.clone());
+                drop(inner);
+                keys.show(now.as_ref(), &sender.unwrap_or_default());
+                changed(app);
+            }
+        }
+        Event::VolumeRequested(v) => {
+            crate::save_settings(app, |s| s.volume = *v);
+            changed(app);
+        }
         // Paired by the PIN shown here: the panel has done its job.
         Event::Paired { fingerprint, .. } => {
             pairing::stop(app);
@@ -258,6 +335,8 @@ fn receiver_event(event: Event) -> Value {
         ),
         Event::CodecChanged(c) => log("info", format!("Stream codec: {c:?}")),
         Event::FrameSize { .. } => json!({ "kind": "ignore" }),
+        // In the state.
+        Event::NowPlaying(_) | Event::VolumeRequested(_) => json!({ "kind": "ignore" }),
         Event::SenderStopped => log("info", "The sender stopped the stream.".into()),
         Event::Mode(m) => log("info", format!("Mode: {}", m.as_str())),
         Event::Status(s) => json!({

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Version of the control protocol, exchanged in [`Control::Hello`].
 /// v2: [`ReceiverReport`] gained underrun counters and stall timers.
 /// v3: [`Control::Mode`].
-/// v4: [`ReceiverReport`] gained the playout latency.
+/// v4: [`ReceiverReport`] gained the playout latency; [`Control::NowPlaying`],
+/// [`Control::Player`] and [`Control::Volume`].
 pub const CONTROL_VERSION: u16 = 4;
 
 /// Largest control frame accepted. Real messages are well under 1 KB.
@@ -68,6 +69,54 @@ pub enum Control {
     /// Sender → receiver: what the audio is for, which sets how much the
     /// receiver buffers. Without one, a receiver assumes `Media`.
     Mode(PlaybackMode),
+    /// Sender → receiver: what its media player plays, at the start and
+    /// whenever it changes. `None`: no player, or it stopped.
+    NowPlaying(Option<NowPlaying>),
+    /// Receiver → sender: a media key pressed at the receiver (headphones,
+    /// lock screen), for the player of the last `NowPlaying`.
+    Player(PlayerCommand),
+    /// The receiver's volume, in percent. Receiver → sender: what it is, at
+    /// the start and whenever it changes. Sender → receiver: set it.
+    Volume(u8),
+}
+
+/// What a sender's media player plays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowPlaying {
+    /// The player's name.
+    pub app: String,
+    /// Empty when the player does not say.
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_play_pause: bool,
+    pub can_next: bool,
+    pub can_previous: bool,
+}
+
+impl NowPlaying {
+    /// Longest text sent, in characters: titles come from web pages too.
+    pub const MAX_TEXT: usize = 200;
+
+    /// Cuts the texts to [`Self::MAX_TEXT`].
+    pub fn shortened(mut self) -> Self {
+        for s in [&mut self.app, &mut self.title, &mut self.artist] {
+            if let Some((i, _)) = s.char_indices().nth(Self::MAX_TEXT) {
+                s.truncate(i);
+            }
+        }
+        self
+    }
+}
+
+/// A media key. `Play` and `Pause` do nothing when that is already the case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerCommand {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
 }
 
 /// What the stream is for (ARCHITECTURE §8, M5 latency reporting).
@@ -278,7 +327,31 @@ mod tests {
             }),
             Control::Stop,
             Control::Mode(PlaybackMode::Live),
+            Control::NowPlaying(None),
+            Control::NowPlaying(Some(NowPlaying {
+                app: "Player".into(),
+                title: "Été".into(),
+                artist: "Café PC & co".into(),
+                playing: true,
+                can_play_pause: true,
+                can_next: true,
+                can_previous: false,
+            })),
+            Control::Player(PlayerCommand::Next),
+            Control::Volume(65),
         ]
+    }
+
+    #[test]
+    fn long_titles_are_cut() {
+        let long = NowPlaying {
+            title: "é".repeat(1000),
+            artist: "short".into(),
+            ..NowPlaying::default()
+        }
+        .shortened();
+        assert_eq!(long.title.chars().count(), NowPlaying::MAX_TEXT);
+        assert_eq!(long.artist, "short");
     }
 
     #[test]

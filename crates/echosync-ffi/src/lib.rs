@@ -10,7 +10,9 @@
 use echosync_audio::{open_system_playback, open_tapped_null_playback, PlaybackConfig};
 use echosync_net::{Identity, TrustStore, TRUST_FILE};
 use echosync_proto::StreamConfig;
-use echosync_receiver::{BufferLimits, Controls, Event, PairAtStart, ReceiverOptions, Status};
+use echosync_receiver::{
+    BufferLimits, Controls, Event, PairAtStart, PlayerCommand, ReceiverOptions, Status,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -142,6 +144,15 @@ pub enum ReceiverEvent {
         bitrate_kbps: u32,
     },
     SenderStopped,
+    /// What the sender's media player plays (null: no player).
+    NowPlaying {
+        now: Option<RemotePlayer>,
+    },
+    /// The sender set the volume, in percent: apply it, then say what it
+    /// became with [`Receiver::set_volume`].
+    VolumeRequested {
+        percent: u8,
+    },
     Status {
         status: ReceiverStatus,
     },
@@ -152,6 +163,29 @@ pub enum ReceiverEvent {
     Stopped {
         error: Option<String>,
     },
+}
+
+/// The media player on the sending device.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RemotePlayer {
+    pub app: String,
+    /// Empty when the player does not say.
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_play_pause: bool,
+    pub can_next: bool,
+    pub can_previous: bool,
+}
+
+/// A media key, for the player on the sending device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MediaKey {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
 }
 
 /// Receives the events of a [`Receiver`], on the receiver's thread.
@@ -210,6 +244,22 @@ impl Receiver {
         };
         self.controls.accept_invite(invite);
         Some(name)
+    }
+
+    /// The volume is this now, in percent: the sender shows it.
+    pub fn set_volume(&self, percent: u8) {
+        self.controls.set_volume(percent);
+    }
+
+    /// Passes a media key to the player on the sending device.
+    pub fn media_key(&self, key: MediaKey) {
+        self.controls.player(match key {
+            MediaKey::Play => PlayerCommand::Play,
+            MediaKey::Pause => PlayerCommand::Pause,
+            MediaKey::PlayPause => PlayerCommand::PlayPause,
+            MediaKey::Next => PlayerCommand::Next,
+            MediaKey::Previous => PlayerCommand::Previous,
+        });
     }
 
     /// Stops the receiver and waits for it to end (a few milliseconds).
@@ -308,6 +358,8 @@ fn run(
             .map(|ms| Duration::from_millis(ms as u64)),
         media: PHONE_MEDIA,
         live: PHONE_LIVE,
+        // The phone's own media volume.
+        volume: None,
         ..ReceiverOptions::default()
     };
     let cfg = StreamConfig::default();
@@ -385,6 +437,18 @@ fn convert(e: Event) -> Option<ReceiverEvent> {
             bitrate_kbps: bitrate / 1000,
         },
         Event::SenderStopped => ReceiverEvent::SenderStopped,
+        Event::NowPlaying(now) => ReceiverEvent::NowPlaying {
+            now: now.map(|p| RemotePlayer {
+                app: p.app,
+                title: p.title,
+                artist: p.artist,
+                playing: p.playing,
+                can_play_pause: p.can_play_pause,
+                can_next: p.can_next,
+                can_previous: p.can_previous,
+            }),
+        },
+        Event::VolumeRequested(percent) => ReceiverEvent::VolumeRequested { percent },
         Event::Status(s) => ReceiverEvent::Status { status: s.into() },
         Event::Warning(message) => ReceiverEvent::Warning { message },
         // Details the app does not show (the mode is in the status).

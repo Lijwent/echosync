@@ -113,8 +113,29 @@ function render() {
       : "Waiting for a sender.";
   }
 
+  volume("volume", s.receiving ? s.settings.volume : null);
+  volume("receiver-volume", s.sendingTo ? s.receiverVolume : null);
+  show($("player"), !!s.player);
+  if (s.player) {
+    const p = s.player;
+    $("player-title").textContent = p.title || p.app;
+    $("player-artist").textContent = p.title ? p.artist || p.app : "";
+    show($("player-play"), !p.playing);
+    show($("player-pause"), p.playing);
+    const can = { previous: p.canPrevious, next: p.canNext, play: p.canPlayPause, pause: p.canPlayPause };
+    for (const b of document.querySelectorAll("[data-key]")) b.disabled = !can[b.dataset.key];
+  }
+
   renderDevices(s.paired);
   renderOutputs();
+}
+
+/** Shows a volume slider at `percent` (null: hidden), unless it is held. */
+function volume(id, percent) {
+  show($(`${id}-field`), percent !== null);
+  if (percent === null || $(id).dataset.held) return;
+  $(id).value = percent;
+  $(`${id}-value`).textContent = `${percent} %`;
 }
 
 // ---- audio outputs -------------------------------------------------------
@@ -463,6 +484,25 @@ $("receive-toggle").addEventListener("change", (ev) => {
 $("receive-on-start").addEventListener("change", (ev) => {
   invoke("set_receive_on_start", { on: ev.target.checked });
 });
+
+for (const [id, command] of [["volume", "set_volume"], ["receiver-volume", "set_receiver_volume"]]) {
+  const el = $(id);
+  el.addEventListener("input", () => {
+    el.dataset.held = "1";
+    $(`${id}-value`).textContent = `${el.value} %`;
+    invoke(command, { percent: el.valueAsNumber, save: false });
+  });
+  // Let go: follow the state again (the other device may have rounded it).
+  el.addEventListener("change", () => {
+    delete el.dataset.held;
+    invoke(command, { percent: el.valueAsNumber, save: true });
+    setTimeout(refresh, 300);
+  });
+}
+
+for (const b of document.querySelectorAll("[data-key]")) {
+  b.addEventListener("click", () => invoke("media_key", { key: b.dataset.key }));
+}
 
 $("firewall-allow").addEventListener("click", async (ev) => {
   ev.target.disabled = true;

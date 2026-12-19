@@ -4,11 +4,20 @@
 //! Windows: the system's media sessions (what the volume flyout shows).
 //! Linux: MPRIS on the session D-Bus. Elsewhere there are none.
 //!
+//! [`Session`] is the other way round: EchoSync shown to the system as a
+//! player, for the keys pressed here while another device's sound plays.
+//!
 //! Calls block for a few milliseconds (they ask the players): not for a
 //! user interface thread.
 
 #[cfg(target_os = "linux")]
 mod mpris;
+#[cfg(target_os = "linux")]
+#[path = "session_linux.rs"]
+mod session;
+#[cfg(windows)]
+#[path = "session_windows.rs"]
+mod session;
 #[cfg(windows)]
 mod smtc;
 
@@ -43,6 +52,48 @@ pub enum Command {
     PlayPause,
     Next,
     Previous,
+}
+
+/// A media key pressed on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
+}
+
+/// EchoSync as a player of this system, until dropped.
+pub struct Session {
+    #[cfg(any(target_os = "linux", windows))]
+    inner: session::Session,
+}
+
+impl Session {
+    /// `on_key` is called on a thread of the system's.
+    pub fn new(on_key: impl Fn(Key) + Send + Sync + 'static) -> Result<Self, String> {
+        #[cfg(any(target_os = "linux", windows))]
+        return Ok(Self {
+            inner: session::Session::new(Box::new(on_key))?,
+        });
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = on_key;
+            Err("no media keys on this system".to_string())
+        }
+    }
+
+    /// What to show and which keys to take; `None`: nothing to control.
+    pub fn show(&mut self, player: Option<&Player>) -> Result<(), String> {
+        #[cfg(any(target_os = "linux", windows))]
+        return self.inner.show(player);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = player;
+            Ok(())
+        }
+    }
 }
 
 /// Programs that only play music.
@@ -87,6 +138,12 @@ const BROWSERS: [&str; 9] = [
 ];
 
 impl Player {
+    /// Whether it is EchoSync's own [`Session`].
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    fn is_own(&self) -> bool {
+        self.id.to_lowercase().contains("echosync")
+    }
+
     /// Whether it surely plays music: no picture to keep in sync.
     pub fn is_music(&self) -> bool {
         let names = format!("{} {}", self.id, self.app).to_lowercase();
@@ -95,7 +152,8 @@ impl Player {
     }
 }
 
-/// The running players; the one a media key would reach comes first.
+/// The running players, without EchoSync itself; the one a media key would
+/// reach comes first.
 pub fn players() -> Result<Vec<Player>, String> {
     #[cfg(target_os = "linux")]
     let list = mpris::players();
@@ -103,7 +161,7 @@ pub fn players() -> Result<Vec<Player>, String> {
     let list = smtc::players();
     #[cfg(not(any(target_os = "linux", windows)))]
     let list = Ok(Vec::new());
-    list
+    list.map(|l: Vec<Player>| l.into_iter().filter(|p| !p.is_own()).collect())
 }
 
 /// Sends a command to a player ([`Player::id`]).

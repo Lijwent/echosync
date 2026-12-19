@@ -175,8 +175,8 @@ impl std::error::Error for ProtoError {}
 
 pub mod control;
 pub use control::{
-    encode_control, Control, ControlDecoder, PlaybackMode, ReceiverReport, RejectReason,
-    CONTROL_VERSION, MAX_CONTROL_FRAME,
+    encode_control, Control, ControlDecoder, NowPlaying, PlaybackMode, PlayerCommand,
+    ReceiverReport, RejectReason, CONTROL_VERSION, MAX_CONTROL_FRAME,
 };
 
 #[cfg(test)]

@@ -14,7 +14,18 @@ Decisions and checks that need a person. Remove an entry once it is settled
   headphones: that is what keeps videos in sync. "Heard here too" is the
   other choice under "From". Is silent the right default?
 
+- **"Sound control on the remote sender device"** was read as: the sender
+  shows and sets the receiver's volume, and the receiver's own volume keys
+  show there. The sender's own volume is left alone (on Windows it does not
+  change what is sent). Is that what was meant?
+- **Titles are sent to the receiver** (what plays, artist, app), over the
+  encrypted connection to a paired device. `send --no-player` turns it off;
+  the apps have no switch for it. Add one?
+
 ## To check
+
+- **Headphone buttons with real headphones** on the phone (Bluetooth and
+  wired): tested with the same key events, sent by adb.
 
 - **The Windows installer** (`cargo tauri build` in `apps/desktop`, then
   `target/release/bundle/nsis/EchoSync_*-setup.exe`) needs an administrator

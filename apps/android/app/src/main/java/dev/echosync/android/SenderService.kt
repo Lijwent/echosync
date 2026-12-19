@@ -78,6 +78,8 @@ class SenderService : Service() {
             }
         }
 
+        fun setVolume(percent: Int) = sender.setVolume(percent.toUByte())
+
         fun stop() {
             stopped = true
             sender.stop()
@@ -102,6 +104,11 @@ class SenderService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val target = intent?.getStringExtra(EXTRA_TARGET)
+        if (intent?.action == ACTION_VOLUME) {
+            run?.setVolume(intent.getIntExtra(EXTRA_PERCENT, 100))
+            if (run == null) stopSelf()
+            return START_NOT_STICKY
+        }
         val consent = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_CONSENT, Intent::class.java) }
         if (intent?.action == ACTION_STOP || target == null || consent == null) {
             stopSelf()
@@ -144,8 +151,9 @@ class SenderService : Service() {
                 }
                 notify("Sending to ${event.name}")
             }
+            is SenderEvent.Volume -> SenderState.update { it.copy(volume = event.percent.toInt()) }
             is SenderEvent.ConnectionLost -> {
-                SenderState.update { it.copy(connected = false, status = "Connection lost, reconnecting") }
+                SenderState.update { it.copy(connected = false, volume = null, status = "Connection lost, reconnecting") }
                 notify("Reconnecting to ${SenderState.ui.value.target}")
             }
             is SenderEvent.Status -> {
@@ -223,6 +231,8 @@ class SenderService : Service() {
     companion object {
         private const val TAG = "EchoSync"
         private const val ACTION_STOP = "dev.echosync.android.STOP_SENDING"
+        private const val ACTION_VOLUME = "dev.echosync.android.VOLUME"
+        private const val EXTRA_PERCENT = "percent"
         private const val EXTRA_TARGET = "target"
         private const val EXTRA_CONSENT = "consent"
         private const val CHANNEL_ID = "sender"
@@ -239,6 +249,13 @@ class SenderService : Service() {
                     .putExtra(EXTRA_TARGET, target)
                     .putExtra(EXTRA_CONSENT, consent),
             )
+
+        /** Sets the receiver's volume; only while sending. */
+        fun setVolume(context: Context, percent: Int) {
+            context.startService(
+                Intent(context, SenderService::class.java).setAction(ACTION_VOLUME).putExtra(EXTRA_PERCENT, percent),
+            )
+        }
 
         fun stop(context: Context) {
             context.stopService(Intent(context, SenderService::class.java))

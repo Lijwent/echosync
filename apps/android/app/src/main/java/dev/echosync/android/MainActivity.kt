@@ -30,8 +30,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -50,17 +53,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.echosync.ffi.MediaKey
+import dev.echosync.ffi.RemotePlayer
 import dev.echosync.ffi.forgetDevice
 import dev.echosync.ffi.pairedDevices
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val settings by lazy { Settings(this) }
@@ -143,6 +153,8 @@ class MainActivity : ComponentActivity() {
                             // Android 10: the first to let apps record others.
                             onSend = if (Build.VERSION.SDK_INT >= 29) ::sendTo else null,
                             onStopSending = ::stopSending,
+                            onKey = { startService(ReceiverService.keyIntent(this, it)) },
+                            onVolume = { if (Build.VERSION.SDK_INT >= 29) SenderService.setVolume(this, it) },
                             onForget = { fp ->
                                 forgetDevice(filesDir.absolutePath, fp)
                                 // The receiver closes a stream from it itself.
@@ -270,6 +282,8 @@ private fun Screen(
     onScan: () -> Unit,
     onSend: ((String) -> Unit)?,
     onStopSending: () -> Unit,
+    onKey: (MediaKey) -> Unit,
+    onVolume: (Int) -> Unit,
     onForget: (String) -> Unit,
 ) {
     Column(
@@ -313,7 +327,8 @@ private fun Screen(
             }
         }
 
-        if (send.target != null) SendingCard(send, onStopSending)
+        ui.player?.let { if (ui.sender != null) PlayerCard(it, onKey) }
+        if (send.target != null) SendingCard(send, onStopSending, onVolume)
         send.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
         // Pairing with a phone is always the phone scanning. The PIN is for
@@ -414,8 +429,53 @@ private fun SettingsCard(settings: Settings, canSend: Boolean, onPort: (Int) -> 
     }
 }
 
+/** The media player on the sending device. */
 @Composable
-private fun SendingCard(send: SendState, onStop: () -> Unit) {
+private fun PlayerCard(p: RemotePlayer, onKey: (MediaKey) -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(p.title.ifEmpty { p.app }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium)
+                if (p.title.isNotEmpty()) {
+                    Text(p.artist.ifEmpty { p.app }, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            MediaButton(R.drawable.ic_previous, "Previous", p.canPrevious) { onKey(MediaKey.PREVIOUS) }
+            if (p.playing) MediaButton(R.drawable.ic_pause, "Pause", p.canPlayPause) { onKey(MediaKey.PAUSE) }
+            else MediaButton(R.drawable.ic_play, "Play", p.canPlayPause) { onKey(MediaKey.PLAY) }
+            MediaButton(R.drawable.ic_next, "Next", p.canNext) { onKey(MediaKey.NEXT) }
+        }
+    }
+}
+
+@Composable
+private fun MediaButton(icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick, enabled = enabled) { Icon(painterResource(icon), contentDescription = label) }
+}
+
+/** Follows [volume], except while the finger is on it. */
+@Composable
+private fun VolumeSlider(volume: Int, label: String, onVolume: (Int) -> Unit) {
+    var dragged by remember { mutableStateOf<Float?>(null) }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Slider(
+            value = dragged ?: volume.toFloat(),
+            onValueChange = { dragged = it; onVolume(it.roundToInt()) },
+            onValueChangeFinished = { dragged = null },
+            valueRange = 0f..100f,
+            modifier = Modifier.weight(1f).semantics { contentDescription = label },
+        )
+    }
+}
+
+@Composable
+private fun SendingCard(send: SendState, onStop: () -> Unit, onVolume: (Int) -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
@@ -423,6 +483,7 @@ private fun SendingCard(send: SendState, onStop: () -> Unit) {
                 style = MaterialTheme.typography.titleLarge,
             )
             send.status?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            send.volume?.let { VolumeSlider(it, "Volume there", onVolume) }
             Button(onClick = onStop) { Text("Stop sending") }
         }
     }

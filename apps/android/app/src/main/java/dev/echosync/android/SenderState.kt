@@ -12,6 +12,8 @@ data class SendState(
     /** The receiver's short ID, once connected. */
     val fingerprint: String? = null,
     val status: String? = null,
+    /** The receiver's volume in percent, once known. */
+    val volume: Int? = null,
     /** Why sending ended, if it failed. */
     val error: String? = null,
 )

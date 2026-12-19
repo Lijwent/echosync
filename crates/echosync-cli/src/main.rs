@@ -11,12 +11,13 @@
 //!                    [--min-buffer-ms 20] [--max-buffer-ms 200] [--no-drift]
 //!                    [--media-min-buffer-ms N] [--media-max-buffer-ms N] [--media-queue-ms N]
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
-//!                    [--invite echosync://pair?…]
+//!                    [--invite echosync://pair?…] [--volume 100] [--keys]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
 //!                 [--source system|tone|file:WAV] [--device NAME] [--app APP] [--own-output]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
+//!                 [--no-player]
 //!   echosync pair [--name NAME]
 //!   echosync discover [--seconds 3]
 //!   echosync devices [--forget NAME|ID] [--full]
@@ -33,6 +34,10 @@
 //! `--own-output` (Linux): an "EchoSync" output becomes the default one, so
 //! nothing is heard here and players keep video in sync with the receiver.
 //! `capture --latency-ms` tells them a latency by hand, to test a player.
+//!
+//! `receive --keys` takes media keys for the sender's player from standard
+//! input, one a line: `play`, `pause`, `next`, `previous`, or `volume N` for
+//! the volume here. `send --no-player` keeps what plays to itself.
 //!
 //! `compare` checks what a receiver played (`--output wav:FILE`) against
 //! what was sent: latency, drift, glitches with timestamps, quality, and
@@ -76,12 +81,13 @@ fn main() -> ExitCode {
                  [--max-buffer-ms N] [--no-drift] [--queue-ms N] [--media-min-buffer-ms N] \
                  [--media-max-buffer-ms N] [--media-queue-ms N] \
                  [--output system|none|wav:FILE] [--device NAME] [--seconds N] \
-                 [--invite LINK]\n  \
+                 [--invite LINK] [--volume PCT] [--keys]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
                  [--source system|tone|file:WAV] [--device NAME] [--app APP] [--own-output] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
-                 [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
+                 [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live] \
+                 [--no-player]\n  \
                  echosync pair [--name NAME]\n  \
                  echosync discover [--seconds N]\n  \
                  echosync devices [--forget NAME|ID] [--full]\n  \
@@ -210,6 +216,7 @@ fn send(args: &[String]) -> Result<()> {
         // Media (music, video a player can sync) or live (games, calls):
         // how much the receiver may buffer.
         mode: opt(args, "--mode", "media".to_string())?.parse()?,
+        share_player: !flag(args, "--no-player"),
         wait_scan: flag(args, "--qr"),
         duration: (seconds > 0.0).then(|| Duration::from_secs_f32(seconds)),
         // Simulated loss, to see the receiver's concealment at work.
@@ -355,7 +362,9 @@ fn warn_about_firewall(port: u16) {
 }
 
 fn receive(args: &[String]) -> Result<()> {
-    use echosync_receiver::{BufferLimits, Controls, Event, PairAtStart, ReceiverOptions};
+    use echosync_receiver::{
+        BufferLimits, Controls, Event, PairAtStart, PlayerCommand, ReceiverOptions,
+    };
     let bind: std::net::SocketAddr =
         opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
     if !bind.ip().is_loopback() {
@@ -406,6 +415,7 @@ fn receive(args: &[String]) -> Result<()> {
         live,
         drift: !flag(args, "--no-drift"),
         duration: (seconds > 0.0).then(|| Duration::from_secs_f32(seconds)),
+        volume: Some(opt(args, "--volume", 100)?),
     };
     if !opts.allow_any_address && !bind.ip().is_unspecified() && !is_local_address(bind.ip()) {
         println!("warning: {bind} is not a local-network address; senders will be refused");
@@ -539,10 +549,36 @@ fn receive(args: &[String]) -> Result<()> {
             s.playout_ms,
             s.device_ms
         ),
+        Event::NowPlaying(None) => println!("the sender's player: none"),
+        Event::NowPlaying(Some(p)) => println!(
+            "the sender's player: {} {}: {:?} by {:?}",
+            p.app,
+            if p.playing { "plays" } else { "paused" },
+            p.title,
+            p.artist
+        ),
+        Event::VolumeRequested(v) => println!("volume: {v} %, set by the sender"),
         Event::Warning(w) => eprintln!("{w}"),
     }
     };
-    let controls = Controls::new();
+    let controls = std::sync::Arc::new(Controls::new());
+    if flag(args, "--keys") {
+        let controls = controls.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
+                match line.trim() {
+                    "play" => controls.player(PlayerCommand::Play),
+                    "pause" => controls.player(PlayerCommand::Pause),
+                    "next" => controls.player(PlayerCommand::Next),
+                    "previous" => controls.player(PlayerCommand::Previous),
+                    l => match l.strip_prefix("volume ").and_then(|v| v.parse().ok()) {
+                        Some(v) => controls.set_volume(v),
+                        None => eprintln!("keys: play, pause, next, previous, volume N"),
+                    },
+                }
+            }
+        });
+    }
     // A sender's code (shown by `send`), e.g. copied from its terminal.
     let invite: String = opt(args, "--invite", String::new())?;
     if !invite.is_empty() {

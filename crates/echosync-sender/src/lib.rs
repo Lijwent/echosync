@@ -10,10 +10,11 @@
 
 mod connect;
 mod latency;
+mod player;
 mod source;
 
 pub use connect::{is_paired, Target, CODE_LIFETIME};
-pub use echosync_proto::PlaybackMode;
+pub use echosync_proto::{NowPlaying, PlaybackMode};
 pub use source::FileSource;
 
 use connect::{resolve_target, Connector, Resolved};
@@ -24,6 +25,7 @@ use echosync_net::{
 };
 use echosync_proto::{AudioHeader, Codec, Control, ReceiverReport, RejectReason, StreamConfig};
 use latency::LatencyTracker;
+use player::Players;
 use source::Ticker;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,6 +64,9 @@ pub struct SenderOptions {
     pub min_bitrate: u32,
     pub adapt: bool,
     pub mode: PlaybackMode,
+    /// Tell the receiver what the media player here plays, and let its media
+    /// keys control it. Only for [`Source::System`].
+    pub share_player: bool,
     /// With nobody to type a PIN ([`Host::interactive`]), still show a code
     /// and wait for a receiver to scan it.
     pub wait_scan: bool,
@@ -90,6 +95,7 @@ impl Default for SenderOptions {
             min_bitrate: 64_000,
             adapt: true,
             mode: PlaybackMode::Media,
+            share_player: true,
             wait_scan: false,
             duration: None,
             loss: 0.0,
@@ -166,6 +172,7 @@ pub enum Typed {
 pub struct Controls {
     stop: AtomicBool,
     mode: Mutex<Option<PlaybackMode>>,
+    volume: Mutex<Option<u8>>,
 }
 
 impl Controls {
@@ -186,6 +193,16 @@ impl Controls {
     /// Asks the receiver for another playback mode.
     pub fn set_mode(&self, mode: PlaybackMode) {
         *self.mode.lock().unwrap() = Some(mode);
+    }
+
+    /// Sets the receiver's volume, in percent. What it became comes back as
+    /// [`Event::Volume`].
+    pub fn set_volume(&self, percent: u8) {
+        *self.volume.lock().unwrap() = Some(percent.min(100));
+    }
+
+    fn take_volume(&self) -> Option<u8> {
+        self.volume.lock().unwrap().take()
     }
 
     fn take_mode(&self) -> Option<PlaybackMode> {
@@ -326,6 +343,8 @@ pub enum Event {
     },
     /// The playback mode changed while streaming.
     Mode(PlaybackMode),
+    /// The receiver's volume, in percent: at the start and on changes there.
+    Volume(u8),
     /// Rate adaptation changed the encoder.
     Adapted {
         loss_pct: f64,
@@ -521,6 +540,10 @@ pub fn run(
 
     let tick =
         Duration::from_secs_f64(cfg.frame_ms as f64 / 1000.0 / (1.0 + opts.clock_skew_ppm * 1e-6));
+    let mut players = match &opts.source {
+        Source::System(config) if opts.share_player => Players::follow(config.app.clone()),
+        _ => None,
+    };
     let mut input = match opts.source {
         Source::System(config) => Input::Capture(open_system_capture(CaptureConfig {
             sample_rate: cfg.sample_rate,
@@ -576,6 +599,11 @@ pub fn run(
             },
         });
         session.send_control(Control::Mode(mode));
+        // Meant for the receiver before.
+        controls.take_volume();
+        if let Some(now) = players.as_ref().and_then(Players::now) {
+            session.send_control(Control::NowPlaying(Some(now)));
+        }
         c.host.event(Event::Streaming {
             codec: codec.kind(),
             frame_ms: cfg.frame_ms,
@@ -614,6 +642,12 @@ pub fn run(
                 session.send_control(Control::Mode(m));
                 c.host.event(Event::Mode(m));
             }
+            if let Some(v) = controls.take_volume() {
+                session.send_control(Control::Volume(v));
+            }
+            if let Some(now) = players.as_mut().and_then(Players::changed) {
+                session.send_control(Control::NowPlaying(now));
+            }
             codec.encode(&pcm, &mut payload)?;
             let ts = seq as u64 * cfg.samples_per_channel() as u64;
             let mut header = AudioHeader::new(codec.kind(), 1, seq, ts);
@@ -650,7 +684,20 @@ pub fn run(
             }
             // Receiver reports (about once a second).
             while let Some(msg) = session.try_recv_control() {
-                let Control::Report(r) = msg else { continue };
+                let r = match msg {
+                    Control::Report(r) => r,
+                    Control::Volume(v) => {
+                        c.host.event(Event::Volume(v.min(100)));
+                        continue;
+                    }
+                    Control::Player(command) => {
+                        if let Some(p) = &players {
+                            p.command(command);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
                 report = Some(r);
                 let measured = latency::end_to_end(
                     codec_kind,

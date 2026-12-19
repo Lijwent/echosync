@@ -16,8 +16,8 @@ use echosync_net::{
     advertise, listen, local_ip, pairing_link, Fingerprint, Identity, Invite, ListenOptions,
     ListenerEvent, NetError, Session, TrustStore, DEFAULT_PORT,
 };
-pub use echosync_proto::PlaybackMode;
 use echosync_proto::{seq_diff, AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
+pub use echosync_proto::{NowPlaying, PlaybackMode, PlayerCommand};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -48,6 +48,11 @@ pub struct ReceiverOptions {
     pub drift: bool,
     /// Stop after this long (`None`: until [`Controls::stop`]).
     pub duration: Option<Duration>,
+    /// Starting volume in percent, applied by the receiver itself. `None`:
+    /// the caller has its own (the phone's media volume). It then applies
+    /// [`Event::VolumeRequested`] and says what came out of it with
+    /// [`Controls::set_volume`].
+    pub volume: Option<u8>,
 }
 
 impl Default for ReceiverOptions {
@@ -63,6 +68,7 @@ impl Default for ReceiverOptions {
             live: BufferLimits::DESKTOP,
             drift: true,
             duration: None,
+            volume: Some(100),
         }
     }
 }
@@ -118,6 +124,8 @@ pub struct Controls {
     pair: AtomicBool,
     close_pairing: AtomicBool,
     invite: std::sync::Mutex<Option<Invite>>,
+    volume: std::sync::Mutex<Option<u8>>,
+    commands: std::sync::Mutex<Vec<PlayerCommand>>,
 }
 
 impl Controls {
@@ -148,6 +156,17 @@ impl Controls {
     /// A sender's invite was scanned: let that sender pair with its PIN.
     pub fn accept_invite(&self, invite: Invite) {
         *self.invite.lock().unwrap() = Some(invite);
+    }
+
+    /// The volume is this now, in percent: the sender is told. Where the
+    /// receiver applies it itself ([`ReceiverOptions::volume`]), this sets it.
+    pub fn set_volume(&self, percent: u8) {
+        *self.volume.lock().unwrap() = Some(percent.min(100));
+    }
+
+    /// Presses a media key for the sender's player.
+    pub fn player(&self, command: PlayerCommand) {
+        self.commands.lock().unwrap().push(command);
     }
 }
 
@@ -251,6 +270,11 @@ pub enum Event {
     SenderStopped,
     /// The sender asked for this playback mode (media is assumed until then).
     Mode(PlaybackMode),
+    /// What the sender's media player plays (`None`: no player). Forgotten
+    /// when the sender disconnects or another takes over.
+    NowPlaying(Option<NowPlaying>),
+    /// The sender set the volume, in percent.
+    VolumeRequested(u8),
     Status(Status),
     /// Something odd but survivable (bad packet, decode error).
     Warning(String),
@@ -342,8 +366,8 @@ pub fn run(
     // Connected, but silent so far: a sender that only pairs or checks on us
     // must not interrupt the one playing.
     let mut waiting: Vec<Session> = Vec::new();
-    let mut resampler = Resampler::new(cfg.channels);
-    let mut resampled = Vec::with_capacity(stream.frame_len * 2);
+    let mut volume = opts.volume.map(|v| v.min(100));
+    let mut out = Output::new(out, cfg.channels, opts.drift, opts.volume);
     let mut last_tick = Instant::now();
     // How the device takes audio from its queue: in chunks of about
     // `device_period` (seconds), the last one at `last_drain`. Measured from
@@ -353,7 +377,6 @@ pub fn run(
     let mut queue_after_pull = Duration::ZERO;
     let mut rx_bytes = 0usize;
     let mut pcm = Vec::with_capacity(stream.frame_len);
-    let mut peak = 0.0f32;
     // Longest gaps this second, to locate stalls: between two packets taken
     // by this loop, and between two passes of the loop.
     let mut last_packet: Option<Instant> = None;
@@ -374,6 +397,19 @@ pub fn run(
         if let Some(invite) = controls.invite.lock().unwrap().take() {
             listener.accept_invite(&invite);
             listener.announce_scan(&invite);
+        }
+        let set = controls.volume.lock().unwrap().take();
+        if set.is_some() && set != volume {
+            volume = set;
+            out.set_volume(set);
+            if let Some(s) = &session {
+                s.send_control(Control::Volume(set.unwrap_or(100)));
+            }
+        }
+        for command in controls.commands.lock().unwrap().drain(..) {
+            if let Some(s) = &session {
+                s.send_control(Control::Player(command));
+            }
         }
         while let Some(event) = listener.try_event() {
             match event {
@@ -403,6 +439,9 @@ pub fn run(
         if let Some(i) = waiting.iter().position(Session::active) {
             let s = waiting.remove(i);
             let p = s.peer().clone();
+            if let Some(v) = volume {
+                s.send_control(Control::Volume(v));
+            }
             let replaced = session.replace(s).map(|old| old.peer().name.clone());
             on_event(Event::Connected {
                 name: p.name,
@@ -419,15 +458,7 @@ pub fn run(
                 .fixed_buffer
                 .unwrap_or(limits.clamp(stream.buffer_target));
             if stream.fade_out(&cfg, &mut pcm, on_event)? {
-                write_frame(
-                    &pcm,
-                    &mut resampler,
-                    &mut resampled,
-                    out,
-                    &stream.drift,
-                    opts.drift,
-                    &mut peak,
-                )?;
+                out.write(&pcm, &stream.drift)?;
             }
             stream = Stream::new(&cfg, target, queue_target)?;
             last_packet = None;
@@ -493,6 +524,22 @@ pub fn run(
                         }
                         stream.drift.set_target(stream.buffer_target + queue_target);
                         on_event(Event::Mode(m));
+                    }
+                    Control::NowPlaying(p) => {
+                        on_event(Event::NowPlaying(p.map(NowPlaying::shortened)))
+                    }
+                    Control::Volume(v) => {
+                        let v = v.min(100);
+                        if opts.volume.is_some() {
+                            volume = Some(v);
+                            out.set_volume(volume);
+                            s.send_control(Control::Volume(v));
+                        } else {
+                            // The caller's answer goes out even if its
+                            // volume had no step closer to the one asked.
+                            volume = None;
+                        }
+                        on_event(Event::VolumeRequested(v));
                     }
                     _ => {}
                 }
@@ -574,15 +621,7 @@ pub fn run(
                 } else {
                     stream.next_frame(&mut pcm, on_event)?;
                 }
-                write_frame(
-                    &pcm,
-                    &mut resampler,
-                    &mut resampled,
-                    out,
-                    &stream.drift,
-                    opts.drift,
-                    &mut peak,
-                )?;
+                out.write(&pcm, &stream.drift)?;
                 continue;
             }
             // Short of target and running dry because of it: stretch the
@@ -608,15 +647,7 @@ pub fn run(
                 stream.stretched += 1;
                 stream.last_stretch = Instant::now();
                 short = is_short(&stream.drift);
-                write_frame(
-                    &pcm,
-                    &mut resampler,
-                    &mut resampled,
-                    out,
-                    &stream.drift,
-                    opts.drift,
-                    &mut peak,
-                )?;
+                out.write(&pcm, &stream.drift)?;
                 continue;
             }
             // Just switched to a mode that buffers more, and the jitter
@@ -632,15 +663,7 @@ pub fn run(
                 stream.codec.conceal(stream.frame_len, &mut pcm)?;
                 stream.drift.add_level(frame);
                 stream.stretched += 1;
-                write_frame(
-                    &pcm,
-                    &mut resampler,
-                    &mut resampled,
-                    out,
-                    &stream.drift,
-                    opts.drift,
-                    &mut peak,
-                )?;
+                out.write(&pcm, &stream.drift)?;
                 continue;
             }
             // Far over target: a delay spike (Wi-Fi power save, a stall)
@@ -717,15 +740,7 @@ pub fn run(
                 stream.drift.on_underrun();
                 stream.last_underrun = Some(Instant::now());
             }
-            write_frame(
-                &pcm,
-                &mut resampler,
-                &mut resampled,
-                out,
-                &stream.drift,
-                opts.drift,
-                &mut peak,
-            )?;
+            out.write(&pcm, &stream.drift)?;
         }
 
         queue_after_pull = out.queued();
@@ -759,7 +774,7 @@ pub fn run(
                     decode_errors: stream.decode_errors,
                     queued_ms: out.queued().as_millis() as u64,
                     device_underrun_ms: o.underrun * 1000 / cfg.sample_rate as u64,
-                    peak,
+                    peak: out.peak,
                     target_ms: stream.buffer_target.as_millis() as u64,
                     level_ms,
                     jitter_ms: stream.estimator.jitter().as_secs_f64() * 1e3,
@@ -789,7 +804,7 @@ pub fn run(
                     device_ms: ms_u16(device),
                 }));
             }
-            peak = 0.0;
+            out.peak = 0.0;
             rx_bytes = 0;
             max_gap_loop = Duration::ZERO;
             max_loop = Duration::ZERO;
@@ -806,15 +821,7 @@ pub fn run(
     if stream.fade_out(&cfg, &mut pcm, on_event)? {
         // In one go, through the resampler like every frame before.
         pcm.resize(pcm.len() + samples_in(&cfg, CLOSING_SILENCE), 0.0);
-        write_frame(
-            &pcm,
-            &mut resampler,
-            &mut resampled,
-            out,
-            &stream.drift,
-            opts.drift,
-            &mut peak,
-        )?;
+        out.write(&pcm, &stream.drift)?;
         let since = Instant::now();
         while !out.queued().is_zero() && since.elapsed() < CLOSING_WAIT {
             std::thread::sleep(Duration::from_millis(2));
@@ -1084,30 +1091,89 @@ fn frame_duration(cfg: &StreamConfig, frame_len: usize) -> Duration {
     Duration::from_secs_f64((frame_len / cfg.channels as usize) as f64 / cfg.sample_rate as f64)
 }
 
-/// Writes one decoded frame to the output, resampled for drift if enabled.
-fn write_frame(
-    pcm: &[f32],
-    resampler: &mut Resampler,
-    resampled: &mut Vec<f32>,
-    out: &mut PlaybackStream,
-    drift: &DriftController,
-    drift_enabled: bool,
-    peak: &mut f32,
-) -> Result<()> {
-    *peak = pcm.iter().fold(*peak, |p, s| p.max(s.abs()));
-    if drift_enabled {
-        resampled.clear();
-        resampler.process(pcm, drift.ratio(), resampled);
-        out.write(resampled)?;
-    } else {
-        out.write(pcm)?;
+/// The output, behind drift correction and the volume.
+struct Output<'a> {
+    stream: &'a mut PlaybackStream,
+    channels: u16,
+    /// `None`: no drift correction.
+    resampler: Option<Resampler>,
+    resampled: Vec<f32>,
+    /// Gain at the end of the last frame, and the one to reach over the next.
+    gain: f32,
+    goal: f32,
+    /// The receiver applies the volume itself.
+    own_volume: bool,
+    /// Peak of what was received (before the volume) since it was last reset.
+    peak: f32,
+}
+
+impl std::ops::Deref for Output<'_> {
+    type Target = PlaybackStream;
+    fn deref(&self) -> &PlaybackStream {
+        self.stream
     }
-    Ok(())
+}
+
+impl<'a> Output<'a> {
+    fn new(stream: &'a mut PlaybackStream, channels: u16, drift: bool, volume: Option<u8>) -> Self {
+        let gain = volume.map_or(1.0, volume_gain);
+        Self {
+            stream,
+            channels,
+            resampler: drift.then(|| Resampler::new(channels)),
+            resampled: Vec::new(),
+            gain,
+            goal: gain,
+            own_volume: volume.is_some(),
+            peak: 0.0,
+        }
+    }
+
+    fn set_volume(&mut self, percent: Option<u8>) {
+        if let (true, Some(v)) = (self.own_volume, percent) {
+            self.goal = volume_gain(v);
+        }
+    }
+
+    /// Writes one decoded frame. At full volume without drift correction,
+    /// its samples are not touched.
+    fn write(&mut self, pcm: &[f32], drift: &DriftController) -> Result<()> {
+        self.peak = pcm.iter().fold(self.peak, |p, s| p.max(s.abs()));
+        self.resampled.clear();
+        match &mut self.resampler {
+            Some(r) => r.process(pcm, drift.ratio(), &mut self.resampled),
+            None => self.resampled.extend_from_slice(pcm),
+        }
+        if self.gain != 1.0 || self.goal != 1.0 {
+            // Over the length of the frame: a jump would click.
+            let (from, to) = (self.gain, self.goal);
+            fade(&mut self.resampled, self.channels, |t| {
+                from + (to - from) * t
+            });
+            self.gain = to;
+        }
+        self.stream.write(&self.resampled)?;
+        Ok(())
+    }
+}
+
+/// Loudness is heard on a curve: 50 % should sound like about half. Cubic,
+/// like the volume sliders of PulseAudio and PipeWire.
+fn volume_gain(percent: u8) -> f32 {
+    (percent.min(100) as f32 / 100.0).powi(3)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_curve() {
+        assert_eq!(volume_gain(0), 0.0);
+        assert_eq!(volume_gain(50), 0.125);
+        assert_eq!(volume_gain(100), 1.0);
+        assert_eq!(volume_gain(255), 1.0);
+    }
 
     #[test]
     fn device_queue_covers_a_period() {

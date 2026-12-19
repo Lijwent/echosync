@@ -2,6 +2,7 @@ package dev.echosync.android
 
 import dev.echosync.ffi.PairedDevice
 import dev.echosync.ffi.ReceiverStatus
+import dev.echosync.ffi.RemotePlayer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -22,6 +23,8 @@ data class UiState(
     /** Codec and frame size of the current stream. */
     val stream: String? = null,
     val status: ReceiverStatus? = null,
+    /** What the sender's media player plays. */
+    val player: RemotePlayer? = null,
     val discoverable: Boolean = true,
     /** Last error or notable event. */
     val message: String? = null,

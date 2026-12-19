@@ -18,6 +18,10 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
   sends to it (it must be receiving). If this PC was playing from that
   device, it stops sending here: the direction is reversed. Leave "Receive
   on this PC" on at both ends to switch back and forth.
+- **Remote control:** while receiving, the sender's media player shows in
+  the window and in the system's own media controls, so this computer's
+  media keys control it. Volumes: one slider for what is received here, one
+  for the device sent to (the phone's volume keys move it too).
 - **Settings:** `desktop.json` in the config directory, next to
   `paired.txt` (`ECHOSYNC_CONFIG_DIR` moves both).
 - `--minimized` starts in the tray without the window. "Start EchoSync when

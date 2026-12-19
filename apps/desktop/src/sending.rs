@@ -46,6 +46,7 @@ pub fn start(app: &AppHandle) {
         connected: None,
         pairing: false,
         mode: opts.mode,
+        volume: None,
     });
     drop(inner);
 
@@ -245,7 +246,14 @@ impl Host for Gui {
                     s.pairing = false;
                 })
             }
-            Event::ConnectionLost(_) => self.update(|s| s.connected = None),
+            Event::ConnectionLost(_) => self.update(|s| {
+                s.connected = None;
+                s.volume = None;
+            }),
+            Event::Volume(v) => {
+                let v = *v;
+                self.update(|s| s.volume = Some(v))
+            }
             _ => {}
         }
         self.emit(sender_event(event));
@@ -393,6 +401,8 @@ fn sender_event(event: Event) -> Value {
             ),
         ),
         Event::Mode(m) => log("info", format!("Mode: {}", m.as_str())),
+        // In the state.
+        Event::Volume(_) => json!({ "kind": "ignore" }),
         Event::Adapted { loss_pct, settings } => log(
             "info",
             format!(
