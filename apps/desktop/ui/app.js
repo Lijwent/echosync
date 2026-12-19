@@ -98,6 +98,10 @@ function render() {
     $("port").value = s.settings.port;
     $("port-save").disabled = true;
   }
+  show($("firewall"), s.receiving && !!s.firewall);
+  $("firewall-text").textContent = s.firewall === "blocked"
+    ? "The Windows firewall blocks EchoSync: other devices cannot send to this PC."
+    : "The Windows firewall does not know EchoSync yet: other devices cannot send to this PC.";
   show($("invite-form"), s.receiving);
   if (!s.receiving) {
     showOwnPin(null);
@@ -458,6 +462,27 @@ $("receive-toggle").addEventListener("change", (ev) => {
 
 $("receive-on-start").addEventListener("change", (ev) => {
   invoke("set_receive_on_start", { on: ev.target.checked });
+});
+
+$("firewall-allow").addEventListener("click", async (ev) => {
+  ev.target.disabled = true;
+  try {
+    await invoke("allow_firewall");
+    log("The firewall lets EchoSync receive now.");
+  } catch (e) {
+    error(`The firewall was not changed: ${e}`);
+  }
+  ev.target.disabled = false;
+});
+
+invoke("get_autostart").then((on) => { $("autostart").checked = on; }, () => {});
+$("autostart").addEventListener("change", async (ev) => {
+  try {
+    await invoke("set_autostart", { on: ev.target.checked });
+  } catch (e) {
+    error(`Could not change that: ${e}`);
+    ev.target.checked = !ev.target.checked;
+  }
 });
 
 $("port").addEventListener("input", () => {

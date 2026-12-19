@@ -104,7 +104,14 @@
       <select id="playback-device" class="outputs"></select>
     </label>
     <p class="status" id="receive-status">Off</p>
+    <div class="confirm" id="firewall" hidden>
+      <p id="firewall-text"></p>
+      <button type="button" class="primary" id="firewall-allow">Allow EchoSync</button>
+    </div>
     <dl class="stats" id="receive-stats" hidden></dl>
+    <label class="check">
+      <input type="checkbox" id="autostart"> Start EchoSync when you sign in
+    </label>
     <label class="check">
       <input type="checkbox" id="receive-on-start"> Receive when EchoSync starts
     </label>

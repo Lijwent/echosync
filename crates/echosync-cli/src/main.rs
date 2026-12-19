@@ -23,6 +23,7 @@
 //!   echosync outputs
 //!   echosync apps
 //!   echosync players [--send play|next|previous]
+//!   echosync firewall [--allow] [--bind ADDR]     (Windows)
 //!   echosync capture <out.wav> [--seconds 5] [--device NAME] [--app APP] [--own-output]
 //!                    [--latency-ms N]
 //!   echosync compare <ref.wav> <out.wav> [--max-glitches N]
@@ -51,6 +52,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 fn main() -> ExitCode {
+    if let Some(code) = echosync_net::firewall::handle_args() {
+        return ExitCode::from(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("send") => send(&args[1..]),
@@ -60,6 +64,7 @@ fn main() -> ExitCode {
         Some("devices") => remote::devices(&args[1..]),
         Some("outputs") => outputs(),
         Some("apps") => apps(),
+        Some("firewall") => firewall(&args[1..]),
         Some("players") => players(&args[1..]),
         Some("capture") => capture(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
@@ -83,6 +88,7 @@ fn main() -> ExitCode {
                  echosync outputs\n  \
                  echosync apps\n  \
                  echosync players [--send play|next|previous]\n  \
+                 echosync firewall [--allow]   (Windows)\n  \
                  echosync capture OUT.wav [--seconds N] [--device NAME] [--app APP] \
                  [--own-output] [--latency-ms N]\n  \
                  echosync compare REF.wav OUT.wav [--max-glitches N] [--verbose]\n  \
@@ -312,10 +318,49 @@ fn capture(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the firewall lets senders in; with `--allow`, adds the rule
+/// (one administrator prompt).
+#[cfg(windows)]
+fn firewall(args: &[String]) -> Result<()> {
+    use echosync_net::firewall::{ask_to_allow, check};
+    let bind: std::net::SocketAddr =
+        opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
+    if flag(args, "--allow") {
+        ask_to_allow()?;
+    }
+    println!("{:?}", check(bind.port())?);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn firewall(_args: &[String]) -> Result<()> {
+    Err("only Windows needs this: here, open UDP port 47000 if a firewall is active".into())
+}
+
+/// Tells the user when senders will not get through. Reading the rules
+/// takes a moment, so it does not hold up the receiver.
+fn warn_about_firewall(port: u16) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use echosync_net::firewall::{check, Access};
+        if matches!(check(port), Ok(Access::NoRule | Access::Blocked)) {
+            eprintln!(
+                "The Windows firewall does not let other devices reach this program. \
+                 To allow it: echosync firewall --allow"
+            );
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = port;
+}
+
 fn receive(args: &[String]) -> Result<()> {
     use echosync_receiver::{BufferLimits, Controls, Event, PairAtStart, ReceiverOptions};
     let bind: std::net::SocketAddr =
         opt(args, "--bind", format!("0.0.0.0:{DEFAULT_PORT}"))?.parse()?;
+    if !bind.ip().is_loopback() {
+        warn_about_firewall(bind.port());
+    }
     // Jitter buffer: "auto" follows measured network jitter within
     // [min, max]; a number fixes it.
     let buffer_opt: String = opt(args, "--buffer-ms", "auto".to_string())?;

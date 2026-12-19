@@ -100,6 +100,29 @@ pub fn start(app: &AppHandle) {
         })
         .expect("spawn the receiver thread");
     changed(app);
+    check_firewall(app);
+}
+
+/// Looks up whether senders can get in, for the window to show.
+pub fn check_firewall(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        use echosync_net::firewall::{check, Access};
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let port = app.state::<App>().lock().settings.port;
+            let problem = match check(port) {
+                Ok(Access::NoRule) => Some("no-rule"),
+                Ok(Access::Blocked) => Some("blocked"),
+                // Not readable: no reason to alarm anyone.
+                Ok(Access::Allowed) | Err(_) => None,
+            };
+            app.state::<App>().lock().firewall = problem;
+            changed(&app);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 /// Switched on by the user: with nothing paired yet, pairing comes next.

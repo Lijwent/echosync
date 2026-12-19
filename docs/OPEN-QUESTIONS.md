@@ -16,6 +16,14 @@ Decisions and checks that need a person. Remove an entry once it is settled
 
 ## To check
 
+- **The Windows installer** (`cargo tauri build` in `apps/desktop`, then
+  `target/release/bundle/nsis/EchoSync_*-setup.exe`) needs an administrator
+  prompt, so it was built but never run. Check: it installs, the rule
+  "EchoSync (…)" is in the firewall, a phone can send to the PC, and
+  uninstalling removes the rule. Then "Allow EchoSync" in a copy that was
+  not installed.
+- **The `.deb` was unpacked and its scripts tried against stand-in
+  firewalls**, not installed (no root on the test VM).
 - **Lip sync with real ears and eyes** on a phone with its screen off, from
   the Ubuntu VM. It was measured on one machine only (see step 5).
 - **The old phone app must be updated.** Control protocol v4: an app built

@@ -10,6 +10,7 @@
 //! blocking.
 
 mod discovery;
+pub mod firewall;
 mod identity;
 mod pairing;
 mod session;

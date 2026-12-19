@@ -1,0 +1,4 @@
+[EchoSync]
+title=EchoSync
+description=Lets other devices send audio to this computer
+ports=47000/udp

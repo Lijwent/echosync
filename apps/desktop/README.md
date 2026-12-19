@@ -20,7 +20,12 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
   on this PC" on at both ends to switch back and forth.
 - **Settings:** `desktop.json` in the config directory, next to
   `paired.txt` (`ECHOSYNC_CONFIG_DIR` moves both).
-- `--minimized` starts in the tray without the window (for autostart).
+- `--minimized` starts in the tray without the window. "Start EchoSync when
+  you sign in" uses it.
+- `--allow-firewall` / `--remove-firewall` (Windows, as administrator):
+  change the firewall rule and exit. The installer runs them; so does
+  "Allow EchoSync" in the window, through a UAC prompt, when a copy that was
+  not installed has no rule.
 - One instance: starting it again shows the running app's window.
 
 ## Build
@@ -36,6 +41,11 @@ cargo build                 # target/debug/echosync-desktop(.exe)
 cargo tauri build           # release build and installer (NSIS on Windows)
 cargo fmt; cargo clippy --all-targets -- -D warnings; cargo test
 ```
+
+`cargo tauri build` makes the installers in `target/release/bundle`: NSIS on
+Windows; `.deb` and AppImage on Linux. `packaging/` has the Windows
+installer's hooks, and the firewalld service, ufw profile and maintainer
+scripts of the `.deb`. They open UDP 47000 only if that firewall is active.
 
 Windows needs the WebView2 runtime (built into Windows 11). Linux needs,
 besides what the workspace needs (`libpipewire-0.3-dev`, `clang`, `cmake`):

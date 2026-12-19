@@ -890,6 +890,28 @@ away. In order:
      where to type it in VLC and mpv.
 6. **Installers:** NSIS on Windows with the firewall rule (below), `.deb`
    and AppImage on Linux with the firewalld/ufw profiles. Autostart option.
+
+   **Step 6, as built** (2026-12-19; packages built, not yet installed).
+   - *One place decides about the Windows firewall*
+     (`echosync_net::firewall`, the COM API `INetFwPolicy2`). `check` reads
+     the rules for this program, its port and the current network profiles:
+     allowed, no rule, or blocked by one. Reading needs no rights. It is
+     what Windows' own prompt leaves behind that blocks: "Cancel" there
+     creates two block rules, and a block rule wins. `allow` removes those
+     and adds the rule.
+   - *Three ways to the same rule:* the installer runs
+     `echosync-desktop.exe --allow-firewall`; the app's window says when the
+     firewall is in the way and "Allow EchoSync" asks through one UAC prompt;
+     the CLI has `echosync firewall [--allow]` and warns at `receive`.
+   - *Windows installer* (NSIS, for all users, English and French, 3.5 MB):
+     the uninstaller removes the rule and the autostart entry.
+   - *`.deb`* (6.8 MB): firewalld service and ufw profile, enabled by the
+     post-install script only where that firewall is active. Tried with
+     stand-ins for both programs: an upgrade leaves the rules alone, a
+     removal takes them out.
+   - *"Start EchoSync when you sign in"* starts it in the tray.
+   - *Left for a person* (administrator prompt, root): running the
+     installers. See `docs/OPEN-QUESTIONS.md`.
 7. **Exit test:** on a fresh Windows VM, install, pair the phone by scanning
    the code, and play, in under a minute. On the Ubuntu VM, a video in mpv
    and in Firefox stays in lip sync on the phone with its screen off, in

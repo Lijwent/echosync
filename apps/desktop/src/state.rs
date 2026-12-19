@@ -132,6 +132,8 @@ pub struct Inner {
     /// Paired devices that turned out to have removed this PC: to be paired
     /// again before anything can be sent to them.
     pub forgot_us: Vec<Fingerprint>,
+    /// Windows: the firewall keeps senders out ("no-rule" or "blocked").
+    pub firewall: Option<&'static str>,
     /// Set once the latest receiver thread has let go of the port.
     pub last_receiver: Option<Arc<std::sync::atomic::AtomicBool>>,
     next_id: u64,
@@ -254,6 +256,7 @@ impl App {
             "sending": inner.sender.is_some(),
             "sendingTo": inner.sender.as_ref().and_then(|s| s.connected.as_ref()).map(|c| &c.0),
             "receiving": inner.receiver.is_some(),
+            "firewall": inner.firewall,
             "playingFrom": inner.receiver.as_ref().and_then(|r| r.playing.as_ref()).map(|p| &p.0),
             "pairing": inner.pairing.is_some(),
             "receivers": receivers,

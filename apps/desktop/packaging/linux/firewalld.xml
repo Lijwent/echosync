@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>EchoSync</short>
+  <description>Lets other devices send audio to this computer.</description>
+  <port protocol="udp" port="47000"/>
+  <include service="mdns"/>
+</service>

@@ -19,6 +19,7 @@ use serde_json::Value;
 use state::{App, Found, UiInput};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 
 pub fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -291,7 +292,39 @@ fn forget(app: AppHandle, fingerprint: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Adds the firewall rule, through Windows' administrator prompt.
+#[tauri::command]
+async fn allow_firewall(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Waits for the user: not on the window's thread.
+        let done = tauri::async_runtime::spawn_blocking(echosync_net::firewall::ask_to_allow).await;
+        receiving::check_firewall(&app);
+        done.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("only for Windows".into())
+    }
+}
+
+/// Whether the app starts when the user signs in.
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    let a = app.autolaunch();
+    if on { a.enable() } else { a.disable() }.map_err(|e| e.to_string())
+}
+
 fn main() {
+    if let Some(code) = echosync_net::firewall::handle_args() {
+        std::process::exit(code.into());
+    }
     let minimized = std::env::args().any(|a| a == "--minimized");
     let app_state = match App::new(echosync_net::config_dir()) {
         Ok(s) => s,
@@ -307,6 +340,14 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app)
         }))
+        // The name under which Windows lists it, and which the uninstaller
+        // removes.
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("EchoSync")
+                .arg("--minimized")
+                .build(),
+        )
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -357,6 +398,9 @@ fn main() {
             stop_pairing,
             accept_invite,
             forget,
+            allow_firewall,
+            get_autostart,
+            set_autostart,
         ])
         .run(tauri::generate_context!())
         .expect("run the EchoSync app");

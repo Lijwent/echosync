@@ -712,6 +712,7 @@ dependencies = [
  "spake2",
  "tempfile",
  "tokio",
+ "windows",
 ]
 
 [[package]]
