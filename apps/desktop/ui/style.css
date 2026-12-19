@@ -1,34 +1,38 @@
+/* The same colours as the Android app (Theme.kt). Text on every background
+   it is used on has a contrast of at least 4.5:1 (src/lang.rs tests it). */
 :root {
   --bg: #f4f5f7;
   --card: #ffffff;
   --text: #1c1f24;
-  --muted: #646b75;
-  --line: #e2e5ea;
-  --accent: #16a34a;
+  --muted: #5b626c;
+  --line: #d9dde3;
+  --edge: #868d97; /* outlines of controls: 3:1 */
+  --accent: #15803d;
   --accent-text: #ffffff;
-  --accent-soft: #e5f6ea;
-  --warn: #b45309;
+  --accent-soft: #ebf9ef;
+  --warn: #92400e;
   --warn-soft: #fef3c7;
   --danger: #b91c1c;
   --field: #f8f9fb;
-  color-scheme: light dark;
+  color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #15171a;
-    --card: #1f2226;
-    --text: #e8eaed;
-    --muted: #9aa1ab;
-    --line: #30343a;
-    --accent: #22c55e;
-    --accent-text: #07210f;
-    --accent-soft: #163a23;
-    --warn: #fbbf24;
-    --warn-soft: #3b2e10;
-    --danger: #f87171;
-    --field: #181a1d;
-  }
+/* Set by app.js, from the setting or the system. */
+:root[data-theme="dark"] {
+  --bg: #15171a;
+  --card: #1f2226;
+  --text: #e8eaed;
+  --muted: #a3aab4;
+  --line: #30343a;
+  --edge: #747b85;
+  --accent: #22c55e;
+  --accent-text: #07210f;
+  --accent-soft: #163a23;
+  --warn: #fbbf24;
+  --warn-soft: #3b2e10;
+  --danger: #f87171;
+  --field: #181a1d;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -39,8 +43,18 @@ body {
   padding: 16px;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 0.875rem/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
+
+main { display: grid; gap: 0 12px; align-items: start; }
+.column { min-width: 0; }
+/* A wide window: sending and receiving next to the rest. */
+@media (min-width: 800px) {
+  main { grid-template-columns: 1fr 1fr; }
+  .wide { grid-column: 1 / -1; }
+}
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 header {
   display: flex;
@@ -49,10 +63,11 @@ header {
   margin-bottom: 14px;
 }
 .logo { width: 40px; height: 40px; flex: none; }
-h1 { font-size: 18px; margin: 0; }
-h2 { font-size: 15px; margin: 0 0 10px; }
+h1 { font-size: 1.125rem; margin: 0; }
+h2 { font-size: 0.9375rem; margin: 0 0 10px; }
 .muted { color: var(--muted); margin: 0; }
-.small { font-size: 12px; }
+.small { font-size: 0.75rem; }
+.note { margin: 0 0 10px; }
 
 .card {
   background: var(--card);
@@ -66,21 +81,30 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .row.head { justify-content: space-between; margin-bottom: 10px; }
 .row.head h2 { margin: 0; }
 
-.field { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; }
-.field > span { width: 64px; color: var(--muted); flex: none; }
-.field select { flex: 1; min-width: 0; }
+/* Fields go under their label when the text is large and the window narrow. */
+.field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0 0 10px; }
+.field > span, legend { width: 5.2rem; color: var(--muted); flex: none; }
+.field select { flex: 1 1 9rem; min-width: 0; }
+fieldset { border: 0; padding: 0; min-width: 0; }
+/* A legend ignores flex: it is put next to its controls by hand. */
+legend { float: left; padding: 0; }
+fieldset.field { display: block; }
+fieldset.field::after { content: ""; display: block; clear: both; }
+fieldset.field legend { line-height: 2.2; margin-right: 10px; }
+#settings .field > span { width: 7rem; }
+#settings > :nth-child(2) { margin-top: 12px; }
 
 select, input:not([type="checkbox"]), button {
   font: inherit;
   color: inherit;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 8px;
   background: var(--field);
   padding: 7px 10px;
 }
 input:not([type="checkbox"]) { flex: 1; min-width: 0; }
 button { cursor: pointer; background: var(--card); }
-button:hover { border-color: var(--muted); }
+button:hover:not(:disabled) { border-color: var(--text); }
 button.primary {
   width: 100%;
   background: var(--accent);
@@ -89,12 +113,18 @@ button.primary {
   font-weight: 600;
   padding: 9px;
 }
-button.primary.stop { background: var(--card); color: var(--text); border-color: var(--line); }
+button.primary.stop { background: var(--card); color: var(--text); border-color: var(--edge); }
 
-.segmented { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.segmented button { border: 0; border-radius: 0; background: var(--field); padding: 6px 14px; }
-.segmented button + button { border-left: 1px solid var(--line); }
-.segmented button[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* Radio buttons side by side: the arrow keys move between them. */
+.segmented { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px; }
+.segmented label { position: relative; cursor: pointer; }
+.segmented input { position: absolute; opacity: 0; inset: 0; width: 100%; margin: 0; cursor: pointer; }
+.segmented span { display: block; padding: 6px 14px; background: var(--field); }
+.segmented label:first-child span { border-radius: 7px 0 0 7px; }
+.segmented label:last-child span { border-radius: 0 7px 7px 0; }
+.segmented label + label { border-left: 1px solid var(--edge); }
+.segmented input:checked + span { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.segmented input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .volume { margin: 12px 0 0; }
 .volume input[type="range"] { flex: 1; padding: 0; border: 0; accent-color: var(--accent); }
@@ -107,7 +137,8 @@ button.icon { width: 36px; height: 36px; padding: 6px; flex: none; }
 button.icon svg { width: 100%; height: 100%; display: block; fill: currentColor; }
 
 .pill {
-  font-size: 12px;
+  font-size: 0.75rem;
+  white-space: nowrap;
   padding: 2px 9px;
   border-radius: 99px;
   background: var(--field);
@@ -126,7 +157,7 @@ button.icon svg { width: 100%; height: 100%; display: block; fill: currentColor;
   margin: 10px 0 0;
 }
 .stats div { display: flex; flex-direction: column; }
-.stats dt { font-size: 11px; color: var(--muted); }
+.stats dt { font-size: 0.75rem; color: var(--muted); }
 .stats dd { margin: 0; font-variant-numeric: tabular-nums; }
 
 .pairing, .confirm {
@@ -140,7 +171,7 @@ button.icon svg { width: 100%; height: 100%; display: block; fill: currentColor;
 .confirm .row button { flex: 1; }
 .qr { display: flex; justify-content: center; margin: 4px 0 8px; }
 .qr svg { width: 220px; height: 220px; border-radius: 8px; background: #fff; }
-.pin { font-size: 30px; font-weight: 700; letter-spacing: 4px; text-align: center; }
+.pin { font-size: 1.875rem; font-weight: 700; letter-spacing: 4px; text-align: center; }
 .hint { color: var(--warn); margin: 8px 0 0; }
 
 #pairing details { margin-top: 12px; }
@@ -149,15 +180,15 @@ button.icon svg { width: 100%; height: 100%; display: block; fill: currentColor;
 
 .check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: var(--muted); }
 
-.port { margin-top: 12px; color: var(--muted); }
-.port input:not([type="checkbox"]) { flex: 0 0 96px; color: var(--text); }
+.port { flex-wrap: wrap; margin-top: 12px; color: var(--muted); }
+.port input:not([type="checkbox"]) { flex: 0 0 6rem; color: var(--text); }
 button:disabled { opacity: .5; cursor: default; }
 button.link {
   border: 0; background: none; padding: 4px 0; color: var(--accent);
   text-decoration: underline;
 }
 
-.help h3 { font-size: 13px; margin: 14px 0 4px; }
+.help h3 { font-size: 0.8125rem; margin: 14px 0 4px; }
 .help ol, .help p { margin: 0; color: var(--muted); }
 .help ol { padding-left: 18px; }
 .help li { margin-bottom: 4px; }
@@ -166,7 +197,7 @@ button.link {
 .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
 .switch span {
   position: absolute; inset: 0; border-radius: 99px;
-  background: var(--line); transition: background .15s;
+  background: var(--edge); transition: background .15s;
 }
 .switch span::after {
   content: ""; position: absolute; left: 3px; top: 3px;
@@ -177,22 +208,34 @@ button.link {
 .switch input:checked + span::after { transform: translateX(18px); }
 .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; scroll-behavior: auto !important; }
+}
+/* Windows' contrast themes replace the colours: keep what shows a state. */
+@media (forced-colors: active) {
+  .segmented input:checked + span, .switch input:checked + span { background: Highlight; color: HighlightText; forced-color-adjust: none; }
+  .switch span { border: 1px solid ButtonText; }
+  .switch span::after { background: ButtonText; }
+  .devices .dot { border: 1px solid CanvasText; }
+  .devices .dot.online { background: Highlight; forced-color-adjust: none; }
+}
+
 .devices { list-style: none; margin: 0; padding: 0; }
 .devices li {
-  display: flex; align-items: center; gap: 10px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
   padding: 8px 0; border-top: 1px solid var(--line);
 }
 .devices li:first-child { border-top: 0; }
-.devices .name { flex: 1; min-width: 0; }
+.devices .name { flex: 1 1 7rem; min-width: 0; }
 .devices .name b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.devices .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); flex: none; }
-.devices .dot.online { background: var(--accent); }
+.devices .dot { width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--edge); flex: none; }
+.devices .dot.online { background: var(--accent); border-color: var(--accent); }
 .devices li.gone b { color: var(--muted); }
 .devices li.gone .small { color: var(--warn); }
 .devices button.sure { color: var(--danger); border-color: var(--danger); }
 
 summary { cursor: pointer; font-weight: 600; }
-.log { margin: 10px 0 0; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 12px; color: var(--muted); }
+.log { margin: 10px 0 0; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 0.75rem; color: var(--muted); }
 .log li.error { color: var(--danger); }
 
 .banner {

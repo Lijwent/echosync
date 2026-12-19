@@ -1,11 +1,12 @@
 //! Sending this PC's audio: runs `echosync_sender::run` on a thread and
 //! turns its events into messages for the window.
 
+use crate::lang::tr;
 use crate::state::{App, Found, SenderRun, UiInput};
 use crate::{auto_mode, pairing, qr_svg, show_window, tray};
 use echosync_audio::CaptureConfig;
-use echosync_net::Fingerprint;
-use echosync_proto::PlaybackMode;
+use echosync_net::{Fingerprint, NetError};
+use echosync_proto::{PlaybackMode, RejectReason};
 use echosync_sender::{CodeReason, Controls, Event, Host, SendError, SenderOptions, Source, Typed};
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
@@ -146,29 +147,45 @@ impl Problem {
 fn describe(e: echosync_sender::Error, chosen: Option<&str>, found: &[Found]) -> Problem {
     let help = |text: String| Problem { text, help: true };
     match e.downcast_ref::<SendError>() {
-        Some(SendError::NoReceiver) => help(
-            "No device is receiving. Open EchoSync on the other device and start receiving there."
-                .into(),
-        ),
+        Some(SendError::NoReceiver) => help(tr!("problem.no_receiver")),
         Some(SendError::NoAnswer { name, .. } | SendError::NotFound(name)) => {
             let name = chosen.unwrap_or(name);
             let receiving = found.iter().any(|f| f.name.eq_ignore_ascii_case(name));
             help(if receiving {
-                format!(
-                    "{name} is receiving, but does not answer this PC. Something on the \
-                     network or on {name} may be blocking the connection."
-                )
+                tr!("problem.no_answer", name = name)
             } else {
-                format!(
-                    "{name} is not receiving. Open EchoSync on it, start receiving, then try \
-                     again."
-                )
+                tr!("problem.not_receiving", name = name)
             })
         }
-        Some(SendError::SeveralReceivers(_)) => {
-            Problem::other("Several receivers found: pick one under \"Send to\".".into())
-        }
-        _ => Problem::other(e.to_string()),
+        Some(SendError::SeveralReceivers(_)) => Problem::other(tr!("problem.several")),
+        _ => match e.downcast_ref::<NetError>() {
+            Some(NetError::Rejected(r)) => Problem {
+                text: rejected(r),
+                help: *r == RejectReason::NotPaired,
+            },
+            _ => Problem::other(e.to_string()),
+        },
+    }
+}
+
+/// Why the other device refused, in words.
+pub fn rejected(r: &RejectReason) -> String {
+    match r {
+        RejectReason::NotPaired => tr!("problem.not_paired"),
+        RejectReason::PairingClosed => tr!("problem.pairing_closed"),
+        RejectReason::WrongPin => tr!("problem.wrong_pin"),
+        RejectReason::TooManyAttempts => tr!("problem.many_pins"),
+        RejectReason::VersionMismatch(_) => tr!("problem.version"),
+        // Dealt with while pairing.
+        RejectReason::InviteReady => r.to_string(),
+    }
+}
+
+/// The name of a mode, as the window shows it.
+pub fn mode_name(mode: PlaybackMode) -> String {
+    match mode {
+        PlaybackMode::Media => tr!("mode.media"),
+        PlaybackMode::Live => tr!("mode.live"),
     }
 }
 
@@ -294,22 +311,18 @@ impl Host for Gui {
 fn sender_event(event: Event) -> Value {
     let log = |kind: &str, text: String| json!({ "kind": kind, "text": text });
     match event {
-        Event::Looking { name: Some(n) } => log("info", format!("Looking for {n}…")),
-        Event::Looking { name: None } => log("info", "Looking for receivers…".into()),
-        Event::TryingLastAddress { name, addr } => log(
-            "info",
-            format!("{name} not found on the network; trying its last address {addr}"),
-        ),
+        Event::Looking { name: Some(n) } => log("info", tr!("log.looking_for", name = n)),
+        Event::Looking { name: None } => log("info", tr!("log.looking")),
+        Event::TryingLastAddress { name, addr } => {
+            log("info", tr!("log.last_address", name = name, addr = addr))
+        }
         Event::Connecting { target, reconnect } => log(
             "connecting",
-            format!(
-                "{} {target}…",
-                if reconnect {
-                    "Reconnecting to"
-                } else {
-                    "Connecting to"
-                }
-            ),
+            if reconnect {
+                tr!("log.reconnecting", name = target)
+            } else {
+                tr!("log.connecting", name = target)
+            },
         ),
         Event::ReconnectFailed(e) => log("info", e),
         Event::NotPaired {
@@ -318,12 +331,12 @@ fn sender_event(event: Event) -> Value {
             "kind": "not-paired",
             "receiver": name,
             "text": if forgot_us.is_some() {
-                format!("{name} has removed this PC from its paired devices.")
+                tr!("log.removed_us", name = name)
             } else {
-                format!("{name} is not paired with this PC yet.")
+                tr!("log.not_paired", name = name)
             },
         }),
-        Event::PinRejected(r) => log("pin-rejected", r.to_string()),
+        Event::PinRejected(r) => log("pin-rejected", rejected(&r)),
         Event::PairingCode {
             link,
             lifetime,
@@ -339,37 +352,29 @@ fn sender_event(event: Event) -> Value {
                 _ => None,
             },
             "text": match reason {
-                CodeReason::Pairing => "On the phone, open EchoSync, tap \"Pair a device\" and \
-                    scan this code.".to_string(),
-                CodeReason::NoPairedReceiver => "No paired device to send to yet. On the phone, \
-                    open EchoSync, tap \"Pair a device\" and scan this code.".to_string(),
+                CodeReason::Pairing => tr!("pair.scan"),
+                CodeReason::NoPairedReceiver => tr!("pair.scan_first"),
                 // After the "not-paired" event, which says why.
-                CodeReason::ForReceiver(_) => "If it is a phone, tap \"Pair a device\" there and \
-                    scan this code. If it is a computer, type the PIN it shows.".to_string(),
-                CodeReason::Renewed => "New code (the previous one still works for a few minutes).".into(),
+                CodeReason::ForReceiver(_) => tr!("pair.scan_receiver"),
+                CodeReason::Renewed => tr!("pair.renewed"),
             },
         }),
-        Event::ScanReportsUnavailable(e) => log(
-            "info",
-            format!("Receivers cannot report a scan directly ({e}); they are checked instead."),
-        ),
+        Event::ScanReportsUnavailable(e) => log("info", tr!("log.no_scan_reports", why = e)),
         Event::PinPrompt { receiver } => json!({ "kind": "pin-prompt", "receiver": receiver }),
-        Event::BadPin => log("pin-rejected", "A PIN has 6 digits.".into()),
+        Event::BadPin => log("pin-rejected", tr!("pair.six_digits")),
         Event::PinNeedsOneReceiver { found } => log(
             "pin-rejected",
             if found == 0 {
-                "No unpaired computer is receiving on this network."
+                tr!("pair.no_computer")
             } else {
-                "Several unpaired devices are receiving: pick one under \"Send to\" and start \
-                 sending, then type its PIN."
-            }
-            .to_string(),
+                tr!("pair.several")
+            },
         ),
-        Event::Scanned { name } => log("info", format!("{name} scanned the code; pairing…")),
-        Event::FoundPaired { name } => log("info", format!("Found {name}, paired before.")),
+        Event::Scanned { name } => log("info", tr!("log.scanned", name = name)),
+        Event::FoundPaired { name } => log("info", tr!("log.found_paired", name = name)),
         Event::PairingFailed { name, error } => log(
             "pin-rejected",
-            format!("Pairing with {name} failed: {error}"),
+            tr!("pair.failed_with", name = name, why = error),
         ),
         Event::Connected {
             name,
@@ -377,43 +382,40 @@ fn sender_event(event: Event) -> Value {
             rtt,
             newly_paired,
             ..
-        } => json!({
-            "kind": "connected",
-            "receiver": name,
-            "text": format!(
-                "{} {name} ({addr}), round trip {:.1} ms",
-                if newly_paired { "Paired with" } else { "Connected to" },
-                rtt.as_secs_f64() * 1e3
-            ),
-        }),
-        Event::SourceStarted => log("info", "Capturing this PC's audio output.".into()),
+        } => {
+            let ms = format!("{:.1}", rtt.as_secs_f64() * 1e3);
+            let text = if newly_paired {
+                tr!("log.paired_with", name = name, addr = addr, ms = ms)
+            } else {
+                tr!("log.connected", name = name, addr = addr, ms = ms)
+            };
+            json!({ "kind": "connected", "receiver": name, "text": text })
+        }
+        Event::SourceStarted => log("info", tr!("log.capturing")),
         Event::Streaming {
-            codec,
-            frame_ms,
-            mode,
-            bitrate,
+            codec, frame_ms, ..
         } => log(
             "info",
-            format!(
-                "Streaming {codec:?}, {frame_ms} ms frames, {} mode{}",
-                mode.as_str(),
-                bitrate.map_or(String::new(), |b| format!(", {} kbps", b / 1000))
+            tr!(
+                "log.streaming",
+                codec = format!("{codec:?}"),
+                frame = frame_ms
             ),
         ),
-        Event::Mode(m) => log("info", format!("Mode: {}", m.as_str())),
+        Event::Mode(m) => log("info", tr!("log.mode", mode = mode_name(m))),
         // In the state.
         Event::Volume(_) => json!({ "kind": "ignore" }),
         Event::Adapted { loss_pct, settings } => log(
             "info",
-            format!(
-                "Loss {loss_pct:.1}%: bitrate {} kbps",
-                settings.bitrate / 1000
+            tr!(
+                "log.adapted",
+                loss = format!("{loss_pct:.1}"),
+                kbps = settings.bitrate / 1000
             ),
         ),
-        Event::FrameTooLarge { bytes, max } => log(
-            "info",
-            format!("A {bytes}-byte frame did not fit in a {max}-byte datagram and was lost."),
-        ),
+        Event::FrameTooLarge { bytes, max } => {
+            log("info", tr!("log.too_large", bytes = bytes, max = max))
+        }
         Event::Stats(s) => json!({
             "kind": "stats",
             "kbps": s.kbps.round(),
@@ -430,7 +432,7 @@ fn sender_event(event: Event) -> Value {
                 "driftPpm": r.drift_ppm,
             })),
         }),
-        Event::ConnectionLost(why) => log("lost", format!("Connection lost: {why}")),
+        Event::ConnectionLost(why) => log("lost", tr!("log.lost", why = why)),
     }
 }
 

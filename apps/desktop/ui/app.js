@@ -8,6 +8,47 @@ const $ = (id) => document.getElementById(id);
 
 let state = null;
 
+// ---- texts and theme -----------------------------------------------------
+
+let texts = {};
+
+/** The text of `key`, with each {name} replaced by its value. */
+function t(key, values = {}) {
+  return (texts[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => values[name] ?? "");
+}
+
+const ms = (n) => t("unit.ms", { n });
+const kbps = (n) => t("unit.kbps", { n });
+const percent = (n) => t("unit.percent", { n });
+
+/** Loads the language in use and fills in the page's fixed texts. */
+async function loadTexts() {
+  const got = await invoke("get_texts");
+  texts = got.texts;
+  document.documentElement.lang = got.code;
+  for (const el of document.querySelectorAll("[data-t]")) el.textContent = t(el.dataset.t);
+  for (const el of document.querySelectorAll("[data-t-label]")) el.setAttribute("aria-label", t(el.dataset.tLabel));
+  for (const el of document.querySelectorAll("[data-t-title]")) el.title = t(el.dataset.tTitle);
+  for (const el of document.querySelectorAll("[data-t-placeholder]")) el.placeholder = t(el.dataset.tPlaceholder);
+  $("language").replaceChildren(
+    new Option(t("settings.system"), ""),
+    ...got.languages.map((l) => {
+      const o = new Option(l.name, l.code);
+      o.lang = l.code;
+      return o;
+    }),
+  );
+}
+
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+
+function applyTheme() {
+  const chosen = state?.settings.theme;
+  document.documentElement.dataset.theme = chosen || (systemDark.matches ? "dark" : "light");
+}
+systemDark.addEventListener("change", applyTheme);
+applyTheme();
+
 function show(el, on) { el.hidden = !on; }
 
 function log(text, cls) {
@@ -42,52 +83,59 @@ function stats(el, items) {
 // ---- state ---------------------------------------------------------------
 
 async function refresh() {
-  state = await invoke("get_state");
+  const got = await invoke("get_state");
+  if (!state || got.settings.language !== state.settings.language) await loadTexts();
+  state = got;
   render();
+}
+
+/** Sets a status line, unless it says so already: it is read out. */
+function say(el, text) {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function render() {
   const s = state;
+  applyTheme();
   $("device").textContent = `${s.name} · ${s.fingerprint}`;
-  if (s.trustError) error(`Paired devices could not be read: ${s.trustError}`);
+  if (s.trustError) error(t("devices.unreadable", { why: s.trustError }));
+  $("language").value = s.settings.language;
+  $("theme").value = s.settings.theme;
 
   // Send to: automatic, then paired and discovered receivers.
   const sel = $("target");
   const chosen = s.settings.receiver || "";
-  const options = [["", "Automatic (a paired receiver nearby)"]];
+  const options = [["", t("send.automatic")]];
   for (const r of s.receivers) {
-    const notes = [r.paired ? null : "not paired", r.online ? null : "offline"].filter(Boolean);
+    const notes = [r.paired ? null : t("send.not_paired"), r.online ? null : t("send.offline")].filter(Boolean);
     options.push([r.name, notes.length ? `${r.name} (${notes.join(", ")})` : r.name]);
   }
   if (chosen && !options.some(([v]) => v.toLowerCase() === chosen.toLowerCase())) {
-    options.push([chosen, `${chosen} (not found)`]);
+    options.push([chosen, `${chosen} (${t("send.not_found")})`]);
   }
   if (document.activeElement !== sel) {
     sel.replaceChildren(...options.map(([v, label]) => new Option(label, v)));
     sel.value = options.find(([v]) => v.toLowerCase() === chosen.toLowerCase())?.[0] ?? "";
   }
 
-  for (const b of document.querySelectorAll("[data-mode]")) {
-    b.setAttribute("role", "radio");
-    b.setAttribute("aria-checked", String(b.dataset.mode === s.settings.mode));
-  }
+  for (const r of document.querySelectorAll("[name=mode]")) r.checked = r.value === s.settings.mode;
 
   const note = s.settings.mode === "auto" && s.sendingMode;
-  $("mode-note").textContent = note === "media" ? "Media now: buffering more, no dropouts."
-    : note === "live" ? "Live now: lowest latency." : "";
+  $("mode-note").textContent = note === "media" ? t("mode.media_now")
+    : note === "live" ? t("mode.live_now") : "";
   show($("mode-note"), !!note);
   for (const el of document.querySelectorAll(".only-linux")) show(el, s.linux);
   for (const el of document.querySelectorAll(".only-windows")) show(el, !s.linux);
 
   const btn = $("send-toggle");
-  btn.textContent = s.sending ? "Stop sending" : "Start sending";
+  btn.textContent = s.sending ? t("send.stop") : t("send.start");
   btn.classList.toggle("stop", s.sending);
   const pill = $("send-pill");
-  pill.textContent = !s.sending ? "Off" : s.sendingTo ? "Sending" : "Connecting";
+  pill.textContent = !s.sending ? t("send.off") : s.sendingTo ? t("send.on") : t("send.connecting");
   pill.className = "pill" + (!s.sending ? "" : s.sendingTo ? " on" : " wait");
   if (!s.sending) show($("send-stats"), false);
   if (s.sending && s.sendingTo) {
-    $("send-status").textContent = `Sending to ${s.sendingTo}.`;
+    say($("send-status"), t("send.sending_to", { name: s.sendingTo }));
   } else if (!s.sending && !$("send-status").dataset.sticky) {
     $("send-status").textContent = "";
   }
@@ -99,18 +147,16 @@ function render() {
     $("port-save").disabled = true;
   }
   show($("firewall"), s.receiving && !!s.firewall);
-  $("firewall-text").textContent = s.firewall === "blocked"
-    ? "The Windows firewall blocks EchoSync: other devices cannot send to this PC."
-    : "The Windows firewall does not know EchoSync yet: other devices cannot send to this PC.";
+  $("firewall-text").textContent = s.firewall === "blocked" ? t("firewall.blocked") : t("firewall.unknown");
   show($("invite-form"), s.receiving);
   if (!s.receiving) {
     showOwnPin(null);
     show($("receive-stats"), false);
-    if (!$("receive-status").dataset.sticky) $("receive-status").textContent = "Off";
+    if (!$("receive-status").dataset.sticky) say($("receive-status"), t("receive.off"));
   } else {
-    $("receive-status").textContent = s.playingFrom
-      ? `Playing from ${s.playingFrom}.`
-      : "Waiting for a sender.";
+    say($("receive-status"), s.playingFrom
+      ? t("receive.playing_from", { name: s.playingFrom })
+      : t("receive.waiting"));
   }
 
   volume("volume", s.receiving ? s.settings.volume : null);
@@ -130,12 +176,12 @@ function render() {
   renderOutputs();
 }
 
-/** Shows a volume slider at `percent` (null: hidden), unless it is held. */
-function volume(id, percent) {
-  show($(`${id}-field`), percent !== null);
-  if (percent === null || $(id).dataset.held) return;
-  $(id).value = percent;
-  $(`${id}-value`).textContent = `${percent} %`;
+/** Shows a volume slider at `value` percent (null: hidden), unless it is held. */
+function volume(id, value) {
+  show($(`${id}-field`), value !== null);
+  if (value === null || $(id).dataset.held) return;
+  $(id).value = value;
+  $(`${id}-value`).textContent = percent(value);
 }
 
 // ---- audio outputs -------------------------------------------------------
@@ -147,7 +193,7 @@ async function loadOutputs() {
   try {
     [outputs, apps] = await Promise.all([invoke("list_outputs"), invoke("list_apps")]);
   } catch (e) {
-    log(`Could not list the audio outputs: ${e}`, "error");
+    log(t("problem.outputs", { why: e }), "error");
   }
   if (state) renderOutputs();
 }
@@ -157,7 +203,7 @@ function outputOptions(chosen, prefix, first) {
   const options = first;
   for (const o of outputs) options.push(new Option(o.name, prefix + o.id));
   if (chosen && !outputs.some((o) => o.id === chosen)) {
-    options.push(new Option(`${chosen} (not connected)`, prefix + chosen));
+    options.push(new Option(t("from.gone", { name: chosen }), prefix + chosen));
   }
   return options;
 }
@@ -166,7 +212,7 @@ function renderOutputs() {
   const s = state.settings;
   const play = $("playback-device");
   if (document.activeElement !== play) {
-    play.replaceChildren(...outputOptions(s.playback_device, "", [new Option("Default output", "")]));
+    play.replaceChildren(...outputOptions(s.playback_device, "", [new Option(t("from.default"), "")]));
     play.value = s.playback_device || "";
   }
   // "From": everything, an output (out:ID), or only one app (app:ID). On
@@ -175,20 +221,19 @@ function renderOutputs() {
   const from = $("capture-device");
   if (document.activeElement !== from) {
     const group = document.createElement("optgroup");
-    group.label = "Only one app";
+    group.label = t("from.one_app");
     for (const a of apps) group.append(new Option(a.name, "app:" + a.id));
     if (s.capture_app && !apps.some((a) => a.id === s.capture_app)) {
-      group.append(new Option(`${s.capture_app} (not playing now)`, "app:" + s.capture_app));
+      group.append(new Option(t("from.app_silent", { name: s.capture_app }), "app:" + s.capture_app));
     }
     if (!group.children.length) {
-      const none = new Option("No app is playing audio", "");
+      const none = new Option(t("from.no_app"), "");
       none.disabled = true;
       group.append(none);
     }
     const first = state.linux
-      ? [new Option("Everything on this PC (silent here)", ""),
-         new Option("Everything on this PC (heard here too)", "shared")]
-      : [new Option("Default output", "")];
+      ? [new Option(t("from.all_silent"), ""), new Option(t("from.all_shared"), "shared")]
+      : [new Option(t("from.default"), "")];
     from.replaceChildren(...outputOptions(s.capture_device, "out:", first), group);
     from.value = s.capture_app ? "app:" + s.capture_app
       : s.capture_device ? "out:" + s.capture_device
@@ -201,35 +246,41 @@ function renderDevices(paired) {
   if (!paired.length) {
     const li = document.createElement("li");
     li.className = "muted";
-    li.textContent = "None yet. \"Pair a device\" shows a code for the phone app to scan. "
-      + "Paired once, sound can go either way.";
+    li.textContent = t("devices.none");
     list.replaceChildren(li);
     return;
   }
+  // The buttons are made anew: the keyboard stays where it was.
+  const focused = document.activeElement?.dataset.focus;
   list.replaceChildren(...paired.map((p) => {
     const li = document.createElement("li");
     // Only devices that are receiving advertise themselves.
     const dot = document.createElement("span");
     dot.className = "dot" + (p.online ? " online" : "");
-    dot.title = p.online ? "Receiving: can be sent to" : "Not receiving now";
+    dot.title = p.online ? t("devices.online") : t("devices.offline");
+    dot.setAttribute("role", "img");
+    dot.setAttribute("aria-label", dot.title);
     const name = document.createElement("div");
     name.className = "name";
     const b = document.createElement("b");
     b.textContent = p.name;
     const small = document.createElement("span");
     small.className = "muted small";
-    small.textContent = p.forgotUs ? "Not paired any more: it removed this PC"
-      : p.sendingTo ? "Sending to it"
-      : p.playingFrom ? "Playing from it" : p.short;
+    small.textContent = p.forgotUs ? t("devices.forgot_us")
+      : p.sendingTo ? t("devices.sending")
+      : p.playingFrom ? t("devices.playing") : p.short;
     if (p.forgotUs) li.className = "gone";
     name.append(b, small);
     // Also reverses the direction: the other side stops when this connects.
     const send = document.createElement("button");
     send.type = "button";
-    send.textContent = p.forgotUs ? "Pair again" : "Send";
-    send.title = p.forgotUs ? `Show a code for ${p.name} to scan`
-      : p.online || p.sendingTo ? `Send this PC's audio to ${p.name}`
-      : `${p.name} is not receiving now: start receiving there first`;
+    send.dataset.focus = `send ${p.fingerprint}`;
+    send.textContent = p.forgotUs ? t("devices.pair_again") : t("devices.send");
+    const { name: who } = p;
+    send.title = p.forgotUs ? t("devices.pair_again_hint", { name: who })
+      : p.online || p.sendingTo ? t("devices.send_hint", { name: who })
+      : t("devices.send_offline_hint", { name: who });
+    send.setAttribute("aria-label", send.title);
     send.disabled = p.sendingTo;
     send.addEventListener("click", () => {
       clearSendProblem();
@@ -239,26 +290,30 @@ function renderDevices(paired) {
     });
     const forget = document.createElement("button");
     forget.type = "button";
-    forget.textContent = "Forget";
+    forget.dataset.focus = `forget ${p.fingerprint}`;
+    forget.textContent = t("devices.forget");
+    forget.setAttribute("aria-label", t("devices.forget_hint", { name: p.name }));
     // Two clicks: the second within 4 s confirms.
     forget.addEventListener("click", async () => {
       if (!forget.classList.contains("sure")) {
         forget.classList.add("sure");
-        forget.textContent = "Forget?";
-        setTimeout(() => { forget.classList.remove("sure"); forget.textContent = "Forget"; }, 4000);
+        forget.textContent = t("devices.forget_sure");
+        forget.removeAttribute("aria-label");
+        setTimeout(() => { forget.classList.remove("sure"); forget.textContent = t("devices.forget"); }, 4000);
         return;
       }
       try {
         await invoke("forget", { fingerprint: p.fingerprint });
-        log(`Forgot ${p.name}.`);
+        log(t("devices.forgot", { name: p.name }));
       } catch (e) {
-        error(`Could not forget ${p.name}: ${e}`);
+        error(t("devices.forget_failed", { name: p.name, why: e }));
       }
       refresh();
     });
     li.append(dot, name, send, forget);
     return li;
   }));
+  if (focused) list.querySelector(`[data-focus="${focused}"]`)?.focus();
 }
 
 // ---- pairing panel -------------------------------------------------------
@@ -292,7 +347,7 @@ function onPairing(e) {
       }
       $("pairing-qr").innerHTML = e.qr;
       $("pairing-qr").title = e.link;
-      $("pairing-note").textContent = `The code changes every ${e.minutes} minutes.`;
+      $("pairing-note").textContent = t("pair.changes", { n: e.minutes });
       const opening = panel.hidden;
       show(panel, true);
       if (opening) panel.scrollIntoView({ block: "start" });
@@ -305,8 +360,7 @@ function onPairing(e) {
       $("pin").select();
       break;
     case "confirm":
-      $("confirm-text").textContent =
-        `${e.receiver} (${e.fingerprint}) scanned this PC's code. Pair with it?`;
+      $("confirm-text").textContent = t("pair.confirm", { name: e.receiver, id: e.fingerprint });
       show($("confirm"), true);
       $("confirm-yes").focus();
       panel.scrollIntoView({ block: "start" });
@@ -319,7 +373,7 @@ function onPairingRun(e) {
   onPairing(e);
   if (e.kind === "paired" || e.kind === "stopped") {
     closePairing();
-    if (e.error) error(`Pairing failed: ${e.error}`);
+    if (e.error) error(t("pair.failed", { why: e.error }));
     refresh();
   }
 }
@@ -355,7 +409,7 @@ function onSender(e) {
       status.textContent = e.text;
       break;
     case "code":
-      status.textContent = "Waiting for a device to pair.";
+      status.textContent = t("send.waiting_pair");
       break;
     case "connected":
       // A separate "Pair a device" may be open meanwhile: leave it.
@@ -366,13 +420,13 @@ function onSender(e) {
     case "stats": {
       const r = e.receiver;
       stats($("send-stats"), [
-        ["Latency", e.latencyMs !== null ? `${e.latencyMs} ms` : "…"],
-        ["Bitrate", `${e.kbps} kbps`],
-        ["Round trip", `${e.rttMs} ms`],
-        ["Receiver buffer", r ? `${r.levelMs} / ${r.targetMs} ms` : "…"],
-        ["Jitter", r ? `${r.jitterMs.toFixed(1)} ms` : null],
-        ["Dropouts", r ? String(r.underruns) : null],
-        ["Loss", e.lossPct !== null ? `${e.lossPct.toFixed(1)} %` : null],
+        [t("stat.latency"), e.latencyMs !== null ? ms(e.latencyMs) : "…"],
+        [t("stat.bitrate"), kbps(e.kbps)],
+        [t("stat.round_trip"), ms(e.rttMs)],
+        [t("stat.receiver_buffer"), r ? ms(`${r.levelMs} / ${r.targetMs}`) : "…"],
+        [t("stat.jitter"), r ? ms(r.jitterMs.toFixed(1)) : null],
+        [t("stat.dropouts"), r ? String(r.underruns) : null],
+        [t("stat.loss"), e.lossPct !== null ? percent(e.lossPct.toFixed(1)) : null],
       ]);
       break;
     }
@@ -403,12 +457,12 @@ function onReceiver(e) {
       break;
     case "status":
       stats($("receive-stats"), [
-        ["Bitrate", `${e.kbps} kbps`],
-        ["Buffer", `${e.levelMs} / ${e.targetMs} ms`],
-        ["Jitter", `${e.jitterMs} ms`],
-        ["Dropouts", String(e.underruns)],
-        ["Drift", `${e.driftPpm} ppm`],
-        ["Mode", e.mode],
+        [t("stat.bitrate"), kbps(e.kbps)],
+        [t("stat.buffer"), ms(`${e.levelMs} / ${e.targetMs}`)],
+        [t("stat.jitter"), ms(e.jitterMs)],
+        [t("stat.dropouts"), String(e.underruns)],
+        [t("stat.drift"), t("unit.ppm", { n: e.driftPpm })],
+        [t("stat.mode"), e.mode],
       ]);
       break;
     case "disconnected":
@@ -448,15 +502,15 @@ $("target").addEventListener("change", (ev) => {
   invoke("set_receiver", { name: ev.target.value || null });
 });
 
-for (const b of document.querySelectorAll("[data-mode]")) {
-  b.addEventListener("click", () => invoke("set_mode", { mode: b.dataset.mode }));
+for (const r of document.querySelectorAll("[name=mode]")) {
+  r.addEventListener("change", () => invoke("set_mode", { mode: r.value }));
 }
 
 $("pin-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const pin = $("pin").value.replace(/\D/g, "");
   if (pin.length !== 6) {
-    $("pin-message").textContent = "A PIN has 6 digits.";
+    $("pin-message").textContent = t("pair.six_digits");
     show($("pin-message"), true);
     return;
   }
@@ -471,7 +525,7 @@ $("confirm-yes").addEventListener("click", () => {
 });
 $("confirm-no").addEventListener("click", () => {
   show($("confirm"), false);
-  log("Not paired; still waiting for a scan.");
+  log(t("pair.declined"));
   invoke("confirm_pairing", { yes: false });
 });
 
@@ -489,7 +543,7 @@ for (const [id, command] of [["volume", "set_volume"], ["receiver-volume", "set_
   const el = $(id);
   el.addEventListener("input", () => {
     el.dataset.held = "1";
-    $(`${id}-value`).textContent = `${el.value} %`;
+    $(`${id}-value`).textContent = percent(el.value);
     invoke(command, { percent: el.valueAsNumber, save: false });
   });
   // Let go: follow the state again (the other device may have rounded it).
@@ -508,19 +562,22 @@ $("firewall-allow").addEventListener("click", async (ev) => {
   ev.target.disabled = true;
   try {
     await invoke("allow_firewall");
-    log("The firewall lets EchoSync receive now.");
+    log(t("firewall.allowed"));
   } catch (e) {
-    error(`The firewall was not changed: ${e}`);
+    error(t("firewall.failed", { why: e }));
   }
   ev.target.disabled = false;
 });
+
+$("language").addEventListener("change", (ev) => invoke("set_language", { language: ev.target.value }));
+$("theme").addEventListener("change", (ev) => invoke("set_theme", { theme: ev.target.value }));
 
 invoke("get_autostart").then((on) => { $("autostart").checked = on; }, () => {});
 $("autostart").addEventListener("change", async (ev) => {
   try {
     await invoke("set_autostart", { on: ev.target.checked });
   } catch (e) {
-    error(`Could not change that: ${e}`);
+    error(t("settings.failed", { why: e }));
     ev.target.checked = !ev.target.checked;
   }
 });
@@ -555,10 +612,10 @@ $("invite-form").addEventListener("submit", async (ev) => {
   if (!link) return;
   try {
     const name = await invoke("accept_invite", { link });
-    log(`Accepting a pairing from ${name}.`);
+    log(t("pair.accepting", { name }));
     $("invite").value = "";
   } catch (e) {
-    error(`That code was not accepted: ${e}`);
+    error(t("pair.bad_link", { why: e }));
   }
 });
 

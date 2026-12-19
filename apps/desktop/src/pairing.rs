@@ -3,6 +3,7 @@
 //! shows a PIN for another computer to type; a PIN shown by another
 //! computer can be typed here.
 
+use crate::lang::tr;
 use crate::sending::{changed, Gui};
 use crate::show_window;
 use crate::state::{App, PairingRun};
@@ -61,7 +62,7 @@ pub fn start(app: &AppHandle) {
                 match result {
                     Ok(Some(p)) => json!({
                         "kind": "paired",
-                        "text": format!("Paired with {}.", p.name),
+                        "text": tr!("pair.paired", name = p.name),
                     }),
                     Ok(None) => json!({ "kind": "stopped" }),
                     Err(e) => json!({ "kind": "stopped", "error": e }),

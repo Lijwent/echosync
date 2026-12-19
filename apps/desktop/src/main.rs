@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auto_mode;
+mod lang;
 mod pairing;
 mod receiving;
 mod sending;
@@ -15,6 +16,7 @@ mod state;
 mod tray;
 
 use echosync_net::Browser;
+use lang::tr;
 use serde_json::Value;
 use state::{App, Found, UiInput};
 use std::time::Duration;
@@ -50,7 +52,7 @@ fn save_settings(app: &AppHandle, change: impl FnOnce(&mut state::Settings)) {
         inner.settings.clone()
     };
     if let Err(e) = settings.save(&state.dir) {
-        let _ = app.emit("error", format!("Could not save the settings: {e}"));
+        let _ = app.emit("error", tr!("settings.not_saved", why = e));
     }
 }
 
@@ -95,7 +97,7 @@ fn discover(app: AppHandle) {
     let mut browser = match Browser::start() {
         Ok(b) => b,
         Err(e) => {
-            let _ = app.emit("error", format!("Cannot look for receivers: {e}"));
+            let _ = app.emit("error", tr!("problem.discovery", why = e));
             return;
         }
     };
@@ -131,6 +133,38 @@ fn discover(app: AppHandle) {
 #[tauri::command]
 fn get_state(app: AppHandle) -> Value {
     app.state::<App>().snapshot()
+}
+
+/// The window's texts, in the language chosen.
+#[tauri::command]
+fn get_texts() -> Value {
+    lang::for_window()
+}
+
+#[tauri::command]
+fn set_language(app: AppHandle, language: String) {
+    lang::choose(&language);
+    save_settings(&app, |s| s.language = language);
+    sending::changed(&app);
+}
+
+#[tauri::command]
+fn set_theme(app: AppHandle, theme: String) {
+    apply_theme(&app, &theme);
+    save_settings(&app, |s| s.theme = theme);
+    sending::changed(&app);
+}
+
+/// The window's frame; the page does its own part.
+fn apply_theme(app: &AppHandle, theme: &str) {
+    let theme = match theme {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_theme(theme);
+    }
 }
 
 #[tauri::command]
@@ -188,7 +222,7 @@ fn set_receive_on_start(app: AppHandle, on: bool) {
 fn set_port(app: AppHandle, port: u16) -> Result<(), String> {
     // Below are the system's own ports, which need privileges on Linux.
     if port < 1024 {
-        return Err("Choose a port from 1024 to 65535.".into());
+        return Err(tr!("settings.port_range"));
     }
     if app.state::<App>().lock().settings.port != port {
         save_settings(&app, |s| s.port = port);
@@ -311,7 +345,7 @@ fn forget(app: AppHandle, fingerprint: String) -> Result<(), String> {
     let state = app.state::<App>();
     let mut trust = state.trust()?;
     if trust.forget(&fingerprint).map_err(|e| e.to_string())? == 0 {
-        return Err("no such device".into());
+        return Err(tr!("devices.no_such"));
     }
     let sending_to_it = {
         let mut inner = state.lock();
@@ -370,7 +404,9 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let receive_on_start = app_state.lock().settings.receive_on_start;
+    let settings = app_state.lock().settings.clone();
+    lang::choose(&settings.language);
+    let receive_on_start = settings.receive_on_start;
     tauri::Builder::default()
         // Two copies would both listen on the receiver port: a second
         // start shows the running one's window instead.
@@ -388,6 +424,7 @@ fn main() {
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
+            apply_theme(&handle, &settings.theme);
             tray::create(&handle)?;
             let h = handle.clone();
             let h2 = app.handle().clone();
@@ -416,6 +453,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_texts,
+            set_language,
+            set_theme,
             start_sending,
             stop_sending,
             set_receiver,

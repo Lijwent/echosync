@@ -1,4 +1,6 @@
 <!doctype html>
+<!-- Texts come from lang/*.json: data-t sets an element's text, data-t-label
+     its aria-label, data-t-title its tooltip, data-t-placeholder a field's. -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -21,179 +23,185 @@
     </div>
   </header>
 
-  <div id="error" class="banner" hidden></div>
+  <div id="error" class="banner" role="alert" hidden></div>
 
+  <main>
   <!-- Shown by "Pair a device", and by a sender with nothing to send to. -->
-  <section class="card" id="pairing" hidden>
+  <section class="card wide" id="pairing" aria-labelledby="pairing-title" hidden>
     <div class="row head">
-      <h2>Pair a device</h2>
-      <button type="button" id="pairing-close">Cancel</button>
+      <h2 id="pairing-title" data-t="pair.title"></h2>
+      <button type="button" id="pairing-close" data-t="pair.cancel"></button>
     </div>
-    <div class="confirm" id="confirm" hidden>
+    <div class="confirm" id="confirm" role="alert" hidden>
       <p id="confirm-text"></p>
       <div class="row">
-        <button type="button" class="primary" id="confirm-yes">Pair</button>
-        <button type="button" id="confirm-no">Not now</button>
+        <button type="button" class="primary" id="confirm-yes" data-t="pair.accept"></button>
+        <button type="button" id="confirm-no" data-t="pair.later"></button>
       </div>
     </div>
     <div class="pairing">
       <p id="pairing-text"></p>
-      <div class="qr" id="pairing-qr"></div>
+      <div class="qr" id="pairing-qr" role="img" data-t-label="pair.qr"></div>
       <p class="muted small" id="pairing-note"></p>
     </div>
     <details id="other-computer">
-      <summary>With another computer</summary>
+      <summary data-t="pair.computer"></summary>
       <div id="own-pin" hidden>
-        <p>Type this PIN on the other computer:</p>
+        <p data-t="pair.type_there"></p>
         <p class="pin" id="receive-pin"></p>
       </div>
-      <p class="muted" id="no-own-pin">One of the two shows a PIN: turn on
-        "Receive on this PC" on either, and choose "Pair a device" there.</p>
+      <p class="muted" id="no-own-pin" data-t="pair.who_shows"></p>
       <form id="pin-form" class="row">
         <input id="pin" inputmode="numeric" autocomplete="off" maxlength="7"
-               placeholder="PIN shown on the other computer" aria-label="PIN">
-        <button type="submit">Pair</button>
+               data-t-placeholder="pair.pin" data-t-label="pair.pin">
+        <button type="submit" data-t="pair.accept"></button>
       </form>
       <form id="invite-form" class="row" hidden>
-        <input id="invite" autocomplete="off" placeholder="Or paste its link (echosync://pair?…)"
-               aria-label="The other computer's pairing link">
-        <button type="submit">Accept</button>
+        <input id="invite" autocomplete="off" data-t-placeholder="pair.link" data-t-label="pair.link_label">
+        <button type="submit" data-t="pair.use_link"></button>
       </form>
-      <p class="hint" id="pin-message" hidden></p>
+      <p class="hint" id="pin-message" role="alert" hidden></p>
     </details>
   </section>
 
-  <section class="card" id="send">
+  <div class="column">
+  <section class="card" id="send" aria-labelledby="send-title">
     <div class="row head">
-      <h2>Send this PC's audio</h2>
-      <span class="pill" id="send-pill">Off</span>
+      <h2 id="send-title" data-t="send.title"></h2>
+      <span class="pill" id="send-pill"></span>
     </div>
     <label class="field">
-      <span>Send to</span>
+      <span data-t="send.to"></span>
       <select id="target"></select>
     </label>
     <label class="field">
-      <span>From</span>
-      <select id="capture-device" class="outputs"></select>
+      <span data-t="send.from"></span>
+      <select id="capture-device"></select>
     </label>
-    <div class="field">
-      <span>Mode</span>
-      <div class="segmented" role="radiogroup" aria-label="Mode">
-        <button type="button" data-mode="auto" title="Media while a player runs that can wait for the sound, live otherwise">Auto</button>
-        <button type="button" data-mode="media" title="Films, video, music: buffers more, no dropouts">Media</button>
-        <button type="button" data-mode="live" title="Games, calls: lowest latency">Live</button>
+    <fieldset class="field">
+      <legend data-t="send.mode"></legend>
+      <div class="segmented">
+        <label data-t-title="mode.auto_hint"><input type="radio" name="mode" value="auto"><span data-t="mode.auto"></span></label>
+        <label data-t-title="mode.media_hint"><input type="radio" name="mode" value="media"><span data-t="mode.media"></span></label>
+        <label data-t-title="mode.live_hint"><input type="radio" name="mode" value="live"><span data-t="mode.live"></span></label>
       </div>
-    </div>
-    <p class="muted small" id="mode-note" hidden></p>
-    <button type="button" class="primary" id="send-toggle">Start sending</button>
-    <p class="status" id="send-status"></p>
-    <button type="button" class="link" id="send-help" hidden>Help with this</button>
+    </fieldset>
+    <p class="muted small note" id="mode-note" hidden></p>
+    <button type="button" class="primary" id="send-toggle"></button>
+    <p class="status" id="send-status" role="status"></p>
+    <button type="button" class="link" id="send-help" data-t="send.help" hidden></button>
     <label class="field volume" id="receiver-volume-field" hidden>
-      <span>Volume</span>
-      <input type="range" id="receiver-volume" min="0" max="100" aria-label="Volume on the other device">
+      <span data-t="send.volume"></span>
+      <input type="range" id="receiver-volume" min="0" max="100">
       <output id="receiver-volume-value"></output>
     </label>
     <dl class="stats" id="send-stats" hidden></dl>
   </section>
 
-  <section class="card" id="receive">
+  <section class="card" id="receive" aria-labelledby="receive-title">
     <div class="row head">
-      <h2>Receive on this PC</h2>
+      <h2 id="receive-title" data-t="receive.title"></h2>
       <label class="switch">
-        <input type="checkbox" id="receive-toggle" aria-label="Receive on this PC">
+        <input type="checkbox" role="switch" id="receive-toggle" data-t-label="receive.title">
         <span></span>
       </label>
     </div>
     <label class="field">
-      <span>Play to</span>
-      <select id="playback-device" class="outputs"></select>
+      <span data-t="receive.to"></span>
+      <select id="playback-device"></select>
     </label>
-    <p class="status" id="receive-status">Off</p>
+    <p class="status" id="receive-status" role="status"></p>
     <div class="player" id="player" hidden>
       <div class="name">
         <b id="player-title"></b>
         <span class="muted small" id="player-artist"></span>
       </div>
-      <button type="button" class="icon" data-key="previous" aria-label="Previous" title="Previous">
+      <button type="button" class="icon" data-key="previous" data-t-label="player.previous" data-t-title="player.previous">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6l-8.5 6 8.5 6zM6 6h2v12H6z"/></svg>
       </button>
-      <button type="button" class="icon" data-key="play" id="player-play" aria-label="Play" title="Play">
+      <button type="button" class="icon" data-key="play" id="player-play" data-t-label="player.play" data-t-title="player.play">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
       </button>
-      <button type="button" class="icon" data-key="pause" id="player-pause" aria-label="Pause" title="Pause">
+      <button type="button" class="icon" data-key="pause" id="player-pause" data-t-label="player.pause" data-t-title="player.pause">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
       </button>
-      <button type="button" class="icon" data-key="next" aria-label="Next" title="Next">
+      <button type="button" class="icon" data-key="next" data-t-label="player.next" data-t-title="player.next">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l8.5 6L6 18zM16 6h2v12h-2z"/></svg>
       </button>
     </div>
     <label class="field volume" id="volume-field" hidden>
-      <span>Volume</span>
+      <span data-t="receive.volume"></span>
       <input type="range" id="volume" min="0" max="100">
       <output id="volume-value"></output>
     </label>
     <div class="confirm" id="firewall" hidden>
       <p id="firewall-text"></p>
-      <button type="button" class="primary" id="firewall-allow">Allow EchoSync</button>
+      <button type="button" class="primary" id="firewall-allow" data-t="firewall.allow"></button>
     </div>
     <dl class="stats" id="receive-stats" hidden></dl>
-    <label class="check">
-      <input type="checkbox" id="autostart"> Start EchoSync when you sign in
-    </label>
-    <label class="check">
-      <input type="checkbox" id="receive-on-start"> Receive when EchoSync starts
-    </label>
-    <form class="row port" id="port-form">
-      <label for="port">Port (UDP)</label>
-      <input type="number" id="port" min="1024" max="65535" step="1" required>
-      <button type="submit" id="port-save" disabled>Change</button>
-    </form>
-    <p class="hint" id="port-message" hidden></p>
   </section>
+  </div>
 
-  <section class="card">
+  <div class="column">
+  <section class="card" aria-labelledby="devices-title">
     <div class="row head">
-      <h2>Paired devices</h2>
-      <button type="button" id="start-pairing">Pair a device</button>
+      <h2 id="devices-title" data-t="devices.title"></h2>
+      <button type="button" id="start-pairing" data-t="pair.title"></button>
     </div>
     <ul class="devices" id="devices"></ul>
   </section>
 
+  <details class="card" id="settings">
+    <summary data-t="settings.title"></summary>
+    <label class="field">
+      <span data-t="settings.language"></span>
+      <select id="language"></select>
+    </label>
+    <label class="field">
+      <span data-t="settings.theme"></span>
+      <select id="theme">
+        <option value="" data-t="settings.system"></option>
+        <option value="light" data-t="settings.theme_light"></option>
+        <option value="dark" data-t="settings.theme_dark"></option>
+      </select>
+    </label>
+    <label class="check">
+      <input type="checkbox" id="autostart"> <span data-t="settings.autostart"></span>
+    </label>
+    <label class="check">
+      <input type="checkbox" id="receive-on-start"> <span data-t="settings.receive_on_start"></span>
+    </label>
+    <form class="row port" id="port-form">
+      <label for="port" data-t="settings.port"></label>
+      <input type="number" id="port" min="1024" max="65535" step="1" required>
+      <button type="submit" id="port-save" data-t="settings.port_change" disabled></button>
+    </form>
+    <p class="hint" id="port-message" role="alert" hidden></p>
+  </details>
+
   <details class="card help" id="help">
-    <summary>Help</summary>
-    <h3>The other device is not receiving, or does not answer</h3>
+    <summary data-t="help.title"></summary>
+    <h3 data-t="help.no_answer"></h3>
     <ol>
-      <li>Open EchoSync on the other device and start receiving there: "Start
-        receiving" on a phone, "Receive on this PC" on a computer.</li>
-      <li>Connect both devices to the same network. A guest Wi-Fi often keeps
-        devices apart, and a VPN can hide them from each other.</li>
-      <li>If it still does not answer, its firewall may block EchoSync. It must
-        allow EchoSync to receive UDP on the port shown in its EchoSync
-        (47000 unless changed). On Windows: Windows Security, Firewall,
-        "Allow an app through firewall", for the kind of network in use
-        (private or public).</li>
+      <li data-t="help.no_answer_1"></li>
+      <li data-t="help.no_answer_2"></li>
+      <li data-t="help.no_answer_3"></li>
     </ol>
-    <h3>The other device asks to be paired again</h3>
-    <p>One of the two has removed the other. Choose "Pair a device" here and
-      scan the code with the phone.</p>
-    <h3>A video's sound comes late</h3>
-    <p class="only-linux" hidden>Video players keep in sync by themselves when
-      "From" is "Everything on this PC" or one app. They need a few seconds
-      after the sound starts.</p>
-    <p class="only-windows" hidden>Windows players cannot know how late the
-      other device plays. Choose the mode "Live" for the shortest delay. Or
-      set the "Latency" shown while sending as the audio delay in your player,
-      with a minus sign: in VLC "Audio track synchronization" (Tools, Track
-      Synchronization), in mpv <code>audio-delay</code>.</p>
-    <h3>Changing the port</h3>
-    <p>Only needed when another program uses it. Paired devices on the same
-      network find the new port by themselves.</p>
+    <h3 data-t="help.pair_again"></h3>
+    <p data-t="help.pair_again_1"></p>
+    <h3 data-t="help.late"></h3>
+    <p class="only-linux" data-t="help.late_linux" hidden></p>
+    <p class="only-windows" data-t="help.late_windows" hidden></p>
+    <h3 data-t="help.port"></h3>
+    <p data-t="help.port_1"></p>
   </details>
 
   <details class="card">
-    <summary>Activity</summary>
+    <summary data-t="activity.title"></summary>
     <ol class="log" id="log"></ol>
   </details>
+  </div>
+  </main>
 
   <script src="app.js"></script>
 </body>

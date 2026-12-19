@@ -1,5 +1,6 @@
 //! The tray icon and its menu, rebuilt whenever the state changes.
 
+use crate::lang::tr;
 use crate::state::App;
 use crate::{pairing, receiving, sending, show_window};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -48,18 +49,18 @@ fn tooltip(app: &AppHandle) -> String {
     let mut parts = Vec::new();
     if let Some(s) = &inner.sender {
         parts.push(match &s.connected {
-            Some((r, _)) => format!("sending to {r}"),
-            None => "sending (connecting)".to_string(),
+            Some((r, _)) => tr!("tray.sending", name = r),
+            None => tr!("tray.connecting"),
         });
     }
     if let Some(r) = &inner.receiver {
         parts.push(match &r.playing {
-            Some((s, _)) => format!("playing from {s}"),
-            None => "receiving".to_string(),
+            Some((s, _)) => tr!("tray.playing", name = s),
+            None => tr!("tray.receiving"),
         });
     }
     if parts.is_empty() {
-        "EchoSync: idle".into()
+        tr!("tray.idle")
     } else {
         format!("EchoSync: {}", parts.join(", "))
     }
@@ -82,9 +83,9 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         app,
         "send",
         if sending {
-            "Stop sending"
+            tr!("send.stop")
         } else {
-            "Start sending"
+            tr!("send.start")
         },
         true,
         None::<&str>,
@@ -93,7 +94,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let auto = CheckMenuItem::with_id(
         app,
         "to:",
-        "Automatic",
+        tr!("tray.automatic"),
         true,
         chosen.is_none(),
         None::<&str>,
@@ -103,7 +104,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         let label = if *paired {
             name.clone()
         } else {
-            format!("{name} (not paired)")
+            format!("{name} ({})", tr!("send.not_paired"))
         };
         let checked = chosen
             .as_deref()
@@ -119,12 +120,12 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     }
     let mut to_items: Vec<&dyn IsMenuItem<Wry>> = vec![&auto];
     to_items.extend(targets.iter().map(|t| t as &dyn IsMenuItem<Wry>));
-    let send_to = Submenu::with_items(app, "Send to", true, &to_items)?;
+    let send_to = Submenu::with_items(app, tr!("send.to"), true, &to_items)?;
 
     let auto_mode = CheckMenuItem::with_id(
         app,
         "mode:auto",
-        "Auto (follows what plays)",
+        tr!("mode.auto"),
         true,
         mode.is_none(),
         None::<&str>,
@@ -132,7 +133,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let media = CheckMenuItem::with_id(
         app,
         "mode:media",
-        "Media (films, music: buffers more, no dropouts)",
+        format!("{} ({})", tr!("mode.media"), tr!("mode.media_hint")),
         true,
         mode == Some(echosync_proto::PlaybackMode::Media),
         None::<&str>,
@@ -140,24 +141,24 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let live = CheckMenuItem::with_id(
         app,
         "mode:live",
-        "Live (games, calls: lowest latency)",
+        format!("{} ({})", tr!("mode.live"), tr!("mode.live_hint")),
         true,
         mode == Some(echosync_proto::PlaybackMode::Live),
         None::<&str>,
     )?;
-    let mode_menu = Submenu::with_items(app, "Mode", true, &[&auto_mode, &media, &live])?;
+    let mode_menu = Submenu::with_items(app, tr!("send.mode"), true, &[&auto_mode, &media, &live])?;
 
     let receive = CheckMenuItem::with_id(
         app,
         "receive",
-        "Receive on this PC",
+        tr!("receive.title"),
         true,
         receiving,
         None::<&str>,
     )?;
-    let pair = MenuItem::with_id(app, "pair", "Pair a device…", true, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open EchoSync", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let pair = MenuItem::with_id(app, "pair", tr!("tray.pair"), true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", tr!("tray.open"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr!("tray.quit"), true, None::<&str>)?;
     Menu::with_items(
         app,
         &[

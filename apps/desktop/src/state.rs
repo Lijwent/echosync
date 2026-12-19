@@ -32,6 +32,10 @@ pub struct Settings {
     pub port: u16,
     /// Volume of received audio, in percent (on top of the output's own).
     pub volume: u8,
+    /// A language of `lang`; "": the system's.
+    pub language: String,
+    /// "light" or "dark"; "": as the system.
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -46,6 +50,8 @@ impl Default for Settings {
             playback_device: None,
             port: echosync_net::DEFAULT_PORT,
             volume: 100,
+            language: String::new(),
+            theme: String::new(),
         }
     }
 }
@@ -301,6 +307,8 @@ mod tests {
             playback_device: None,
             port: 47123,
             volume: 40,
+            language: "fr".into(),
+            theme: "dark".into(),
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

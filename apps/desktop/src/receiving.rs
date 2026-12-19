@@ -1,6 +1,7 @@
 //! Receiving on this PC: runs `echosync_receiver::run` on a thread, playing
 //! to the chosen output, and turns its events into messages for the window.
 
+use crate::lang::tr;
 use crate::sending::changed;
 use crate::state::{App, ReceiverRun};
 use crate::{pairing, sending};
@@ -77,7 +78,7 @@ pub fn start(app: &AppHandle) {
                     device,
                     ..PlaybackConfig::default()
                 })
-                .map_err(|e| format!("cannot open the audio output: {e}"))?;
+                .map_err(|e| tr!("problem.output", why = e))?;
                 let mut on_event = |e: Event| on_event(&app2, id, &mut keys, e);
                 echosync_receiver::run(
                     &opts,
@@ -162,7 +163,7 @@ pub fn accept_invite(app: &AppHandle, link: &str) -> Result<String, String> {
     let r = inner
         .receiver
         .as_ref()
-        .ok_or("start receiving first".to_string())?;
+        .ok_or_else(|| tr!("pair.receive_first"))?;
     let name = invite.name.clone();
     r.controls.accept_invite(invite);
     Ok(name)
@@ -283,62 +284,49 @@ fn on_event(app: &AppHandle, id: u64, keys: &mut MediaKeys, event: Event) {
 fn receiver_event(event: Event) -> Value {
     let log = |kind: &str, text: String| json!({ "kind": kind, "text": text });
     match event {
-        Event::MdnsUnavailable(e) => log(
-            "info",
-            format!("Not discoverable on the network ({e}); senders need this PC's address."),
-        ),
-        Event::Listening { addr, .. } => log("info", format!("Listening on {addr}.")),
+        Event::MdnsUnavailable(e) => log("info", tr!("log.mdns", why = e)),
+        Event::Listening { addr, .. } => log("info", tr!("log.listening", addr = addr)),
         Event::PairingOpen { pin, retry, .. } => json!({
             "kind": "pairing",
             "pin": pin,
-            "text": retry.then_some("Too many wrong PINs: new PIN."),
+            "text": retry.then(|| tr!("log.new_pin")),
         }),
         Event::Paired { name, .. } => json!({
             "kind": "paired",
-            "text": format!("Paired with {name}."),
+            "text": tr!("pair.paired", name = name),
         }),
         Event::ScanAnnounced {
             sender,
             error: None,
-        } => log(
-            "info",
-            format!("Told {sender} its code was scanned; confirm there."),
-        ),
+        } => log("info", tr!("log.told_sender", name = sender)),
         Event::ScanAnnounced {
             sender,
             error: Some(e),
         } => log(
             "info",
-            format!("Could not reach {sender} directly ({e}); it will find this PC."),
+            tr!("log.sender_unreachable", name = sender, why = e),
         ),
-        Event::Refused { addr, reason } => log("info", format!("Refused {addr}: {reason}")),
+        Event::Refused { addr, reason } => {
+            log("info", tr!("log.refused", addr = addr, why = reason))
+        }
         Event::Connected { name, addr, .. } => json!({
             "kind": "connected",
             "sender": name,
-            "text": format!("Playing from {name} ({addr})."),
+            "text": tr!("log.playing", name = name, addr = addr),
         }),
-        Event::Disconnected(why) => log("disconnected", format!("Sender disconnected: {why}")),
+        Event::Disconnected(why) => log("disconnected", tr!("log.disconnected", why = why)),
         Event::StreamInfo {
-            codec,
-            frame_ms,
-            bitrate,
+            codec, frame_ms, ..
         } => log(
             "info",
-            format!(
-                "Stream: {codec:?}, {frame_ms} ms frames{}",
-                if bitrate > 0 {
-                    format!(", {} kbps", bitrate / 1000)
-                } else {
-                    String::new()
-                }
-            ),
+            tr!("log.stream", codec = format!("{codec:?}"), frame = frame_ms),
         ),
-        Event::CodecChanged(c) => log("info", format!("Stream codec: {c:?}")),
+        Event::CodecChanged(c) => log("info", tr!("log.codec", codec = format!("{c:?}"))),
         Event::FrameSize { .. } => json!({ "kind": "ignore" }),
         // In the state.
         Event::NowPlaying(_) | Event::VolumeRequested(_) => json!({ "kind": "ignore" }),
-        Event::SenderStopped => log("info", "The sender stopped the stream.".into()),
-        Event::Mode(m) => log("info", format!("Mode: {}", m.as_str())),
+        Event::SenderStopped => log("info", tr!("log.sender_stopped")),
+        Event::Mode(m) => log("info", tr!("log.mode", mode = sending::mode_name(m))),
         Event::Status(s) => json!({
             "kind": "status",
             "kbps": s.kbps.round(),
@@ -349,7 +337,7 @@ fn receiver_event(event: Event) -> Value {
             "underruns": s.underruns,
             "driftPpm": s.drift_ppm.round(),
             "rttMs": (s.rtt_ms * 10.0).round() / 10.0,
-            "mode": s.mode.as_str(),
+            "mode": sending::mode_name(s.mode),
         }),
         Event::Warning(w) => log("info", w),
     }

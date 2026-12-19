@@ -22,6 +22,9 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
   the window and in the system's own media controls, so this computer's
   media keys control it. Volumes: one slider for what is received here, one
   for the device sent to (the phone's volume keys move it too).
+- **Language and appearance:** English and French; light and dark. Both
+  follow the system unless chosen under Settings. The whole window and the
+  tray menu change at once.
 - **Settings:** `desktop.json` in the config directory, next to
   `paired.txt` (`ECHOSYNC_CONFIG_DIR` moves both).
 - `--minimized` starts in the tray without the window. "Start EchoSync when
@@ -31,6 +34,21 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
   "Allow EchoSync" in the window, through a UAC prompt, when a copy that was
   not installed has no rule.
 - One instance: starting it again shows the running app's window.
+
+## Interface texts and colours
+
+- All texts are in `ui/lang/<code>.json`, used by the window and by the Rust
+  side (`tr!`, tray, messages). English is the fallback.
+- **Adding a language:** copy `en.json` to `ui/lang/<code>.json`, translate
+  the values (keep the `{names}`), and add the file to `LANGUAGES` in
+  `src/lang.rs`. The tests then check that no text is missing or left over.
+  The phone's texts are in `apps/android/app/src/main/res/values*`.
+- **Colours** are the variables at the top of `ui/style.css`, the same as the
+  phone's (`Theme.kt`). A test computes the contrast of each pair in use:
+  4.5:1 for text, 3:1 for the outlines of controls.
+- **Accessibility:** every control has a name and works from the keyboard;
+  state changes are announced (`role="status"`, errors `role="alert"`); Ctrl
+  +/− zooms; Windows' contrast themes and "reduce motion" are followed.
 
 ## Build
 
