@@ -10,7 +10,7 @@ use crate::{Fingerprint, NetError};
 use echosync_proto::CONTROL_VERSION;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 pub const SERVICE_TYPE: &str = "_echosync._udp.local.";
@@ -58,9 +58,18 @@ fn dns_label(name: &str) -> String {
     }
 }
 
-/// Advertises a receiver called `name`, listening on `port`, on every interface.
-pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisement, NetError> {
+/// Advertises a receiver called `name`, listening on `addr`, on every
+/// interface. One that listens on IPv4 gives no IPv6 address: nothing would
+/// answer there.
+pub fn advertise(
+    name: &str,
+    fp: &Fingerprint,
+    addr: SocketAddr,
+) -> Result<Advertisement, NetError> {
     let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+    if addr.is_ipv4() {
+        daemon.disable_interface(IfKind::IPv6).map_err(mdns_err)?;
+    }
     // Loopback addresses are useless to other machines. WSL2 also puts a
     // non-loopback address (10.255.255.254) on `lo`, so drop it by name too.
     daemon
@@ -81,7 +90,7 @@ pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisemen
         ("name".to_string(), name.to_string()),
     ]
     .into();
-    let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), port, props)
+    let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, (), addr.port(), props)
         .map_err(mdns_err)?
         .enable_addr_auto();
     // A receiver that vanishes without a goodbye (killed, Wi-Fi lost) stays
@@ -99,16 +108,17 @@ pub fn advertise(name: &str, fp: &Fingerprint, port: u16) -> Result<Advertisemen
 pub struct Discovered {
     pub name: String,
     pub fingerprint: Option<Fingerprint>,
-    /// Best address first (private IPv4, then other IPv4, then IPv6).
+    /// IPv4 only, never empty, best address first (private, then others).
     pub addrs: Vec<SocketAddr>,
 }
 
-fn address_rank(ip: &IpAddr) -> u8 {
-    match ip {
-        IpAddr::V4(v4) if v4.is_private() => 0,
-        IpAddr::V4(v4) if v4.is_loopback() => 3,
-        IpAddr::V4(_) => 1,
-        IpAddr::V6(_) => 2,
+fn address_rank(ip: &Ipv4Addr) -> u8 {
+    if ip.is_private() {
+        0
+    } else if ip.is_loopback() {
+        2
+    } else {
+        1
     }
 }
 
@@ -147,6 +157,8 @@ pub struct Browser {
 impl Browser {
     pub fn start() -> Result<Self, NetError> {
         let daemon = ServiceDaemon::new().map_err(mdns_err)?;
+        // Asked over IPv6, a device answers with its IPv6 addresses only.
+        daemon.disable_interface(IfKind::IPv6).map_err(mdns_err)?;
         let rx = daemon.browse(SERVICE_TYPE).map_err(mdns_err)?;
         Ok(Self {
             daemon,
@@ -197,14 +209,16 @@ impl Drop for Browser {
     }
 }
 
+/// `None` until an IPv4 address is known. Receivers listen on IPv4, but older
+/// ones advertise their IPv6 addresses too, and those may arrive first.
 fn to_discovered(info: &mdns_sd::ResolvedService) -> Option<Discovered> {
-    let mut ips: Vec<IpAddr> = info
+    let mut ips: Vec<Ipv4Addr> = info
         .addresses
         .iter()
-        .map(|a| a.to_ip_addr())
-        // Link-local IPv6 needs a scope id that SocketAddr parsing loses;
-        // skip it.
-        .filter(|ip| !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80))
+        .filter_map(|a| match a.to_ip_addr() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
         .collect();
     ips.sort_by_key(address_rank);
     let d = Discovered {
@@ -219,7 +233,7 @@ fn to_discovered(info: &mdns_sd::ResolvedService) -> Option<Discovered> {
             .and_then(|s| s.parse().ok()),
         addrs: ips
             .into_iter()
-            .map(|ip| SocketAddr::new(ip, info.port))
+            .map(|ip| SocketAddr::new(ip.into(), info.port))
             .collect(),
     };
     (!d.addrs.is_empty()).then_some(d)
@@ -233,5 +247,27 @@ mod tests {
     fn labels() {
         assert_eq!(dns_label("Living Room PC"), "living-room-pc");
         assert_eq!(dns_label("!!!"), "echosync");
+    }
+
+    fn resolved(ips: &str) -> mdns_sd::ResolvedService {
+        let props: HashMap<String, String> = [("name".into(), "Living room".into())].into();
+        ServiceInfo::new(SERVICE_TYPE, "x", "x.local.", ips, 47000, props)
+            .unwrap()
+            .as_resolved_service()
+    }
+
+    #[test]
+    fn a_device_is_found_by_its_ipv4_address_only() {
+        assert_eq!(to_discovered(&resolved("2001:db8::5")), None);
+        assert_eq!(to_discovered(&resolved("fd00::5,fe80::5")), None);
+        let d = to_discovered(&resolved("2001:db8::5,203.0.113.5,192.168.1.5")).unwrap();
+        assert_eq!(d.name, "Living room");
+        assert_eq!(
+            d.addrs,
+            [
+                "192.168.1.5:47000".parse().unwrap(),
+                "203.0.113.5:47000".parse().unwrap()
+            ]
+        );
     }
 }

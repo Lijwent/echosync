@@ -300,7 +300,7 @@ pub fn run(
     })?;
     let port = listener.local_addr().port();
     let _advert = if opts.mdns {
-        match advertise(&opts.name, &identity.fingerprint, port) {
+        match advertise(&opts.name, &identity.fingerprint, listener.local_addr()) {
             Ok(a) => Some(a),
             Err(e) => {
                 on_event(Event::MdnsUnavailable(e.to_string()));

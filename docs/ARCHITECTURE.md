@@ -795,6 +795,13 @@ away. In order:
      output gets 60 ms of silence before it is closed.
    - *Errors.* "X is not receiving" when it is not on the network, "does not
      answer" when it says it is; shown once. The firewall is in "Help".
+   - *The phone was tried at its IPv6 address, which failed; the next click
+     worked.* Receivers listen on IPv4 only but advertised IPv6 too. Asked
+     over IPv6, mDNS answers with the IPv6 addresses only, and the sender
+     took the first answer. Receivers now advertise IPv4 only, and senders
+     ignore IPv6 answers (phones with the older app still send them). Found
+     by reading the code, as the dev VM has no usable IPv6; covered by a unit
+     test, and the failure did not come back in real use afterwards.
    - *New settings.* The port to receive on (phone and desktop); on the phone,
      "Start when the app opens": receives, or sends to the same device,
      whichever was last. Android still asks before each sending.
