@@ -85,6 +85,7 @@
     </div>
     <button type="button" class="primary" id="send-toggle">Start sending</button>
     <p class="status" id="send-status"></p>
+    <button type="button" class="link" id="send-help" hidden>Help with this</button>
     <dl class="stats" id="send-stats" hidden></dl>
   </section>
 
@@ -105,6 +106,12 @@
     <label class="check">
       <input type="checkbox" id="receive-on-start"> Receive when EchoSync starts
     </label>
+    <form class="row port" id="port-form">
+      <label for="port">Port (UDP)</label>
+      <input type="number" id="port" min="1024" max="65535" step="1" required>
+      <button type="submit" id="port-save" disabled>Change</button>
+    </form>
+    <p class="hint" id="port-message" hidden></p>
   </section>
 
   <section class="card">
@@ -114,6 +121,28 @@
     </div>
     <ul class="devices" id="devices"></ul>
   </section>
+
+  <details class="card help" id="help">
+    <summary>Help</summary>
+    <h3>The other device is not receiving, or does not answer</h3>
+    <ol>
+      <li>Open EchoSync on the other device and start receiving there: "Start
+        receiving" on a phone, "Receive on this PC" on a computer.</li>
+      <li>Connect both devices to the same network. A guest Wi-Fi often keeps
+        devices apart, and a VPN can hide them from each other.</li>
+      <li>If it still does not answer, its firewall may block EchoSync. It must
+        allow EchoSync to receive UDP on the port shown in its EchoSync
+        (47000 unless changed). On Windows: Windows Security, Firewall,
+        "Allow an app through firewall", for the kind of network in use
+        (private or public).</li>
+    </ol>
+    <h3>The other device asks to be paired again</h3>
+    <p>One of the two has removed the other. Choose "Pair a device" here and
+      scan the code with the phone.</p>
+    <h3>Changing the port</h3>
+    <p>Only needed when another program uses it. Paired devices on the same
+      network find the new port by themselves.</p>
+  </details>
 
   <details class="card">
     <summary>Activity</summary>

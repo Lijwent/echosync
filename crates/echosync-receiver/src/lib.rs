@@ -14,7 +14,7 @@ use echosync_core::{
 };
 use echosync_net::{
     advertise, listen, local_ip, pairing_link, Fingerprint, Identity, Invite, ListenOptions,
-    ListenerEvent, Session, TrustStore, DEFAULT_PORT,
+    ListenerEvent, NetError, Session, TrustStore, DEFAULT_PORT,
 };
 pub use echosync_proto::PlaybackMode;
 use echosync_proto::{seq_diff, AudioHeader, Codec, Control, ReceiverReport, StreamConfig};
@@ -287,7 +287,17 @@ pub fn run(
             name: opts.name.clone(),
             allow_any_address: opts.allow_any_address,
         },
-    )?;
+    )
+    .map_err(|e| -> Error {
+        match e {
+            NetError::Io(e) if e.kind() == std::io::ErrorKind::AddrInUse => format!(
+                "UDP port {} is already used by another program: choose another port",
+                opts.bind.port()
+            )
+            .into(),
+            e => e.into(),
+        }
+    })?;
     let port = listener.local_addr().port();
     let _advert = if opts.mdns {
         match advertise(&opts.name, &identity.fingerprint, port) {
@@ -323,6 +333,8 @@ pub fn run(
     let initial_target = opts.fixed_buffer.unwrap_or(limits.clamp(INITIAL_TARGET));
     let mut stream = Stream::new(&cfg, initial_target, queue_target)?;
     let mut session: Option<Session> = None;
+    // The session's sender said it was done: nothing new to expect.
+    let mut sender_done = false;
     // Connected, but silent so far: a sender that only pairs or checks on us
     // must not interrupt the one playing.
     let mut waiting: Vec<Session> = Vec::new();
@@ -402,10 +414,29 @@ pub fn run(
             let target = opts
                 .fixed_buffer
                 .unwrap_or(limits.clamp(stream.buffer_target));
+            if stream.fade_out(&cfg, &mut pcm, on_event)? {
+                write_frame(
+                    &pcm,
+                    &mut resampler,
+                    &mut resampled,
+                    out,
+                    &stream.drift,
+                    opts.drift,
+                    &mut peak,
+                )?;
+            }
             stream = Stream::new(&cfg, target, queue_target)?;
             last_packet = None;
+            sender_done = false;
         }
         if let Some(why) = session.as_ref().and_then(Session::closed) {
+            // What is buffered is still played, unless the sender was
+            // forgotten here: that is meant to silence it.
+            stream.ending = Some(if session.as_ref().is_some_and(Session::unpaired) {
+                Ending::Now
+            } else {
+                Ending::PlayOut
+            });
             on_event(Event::Disconnected(why));
             session = None;
         }
@@ -413,6 +444,10 @@ pub fn run(
         // Drain everything that arrived.
         if let Some(s) = &session {
             while let Some(packet) = s.try_recv_audio() {
+                // After the last frame: a straggler starts nothing new.
+                if sender_done && stream.ending.is_none() {
+                    continue;
+                }
                 let t = Instant::now();
                 if let Some(l) = last_packet {
                     max_gap_loop = max_gap_loop.max(t - l);
@@ -428,7 +463,11 @@ pub fn run(
                         frame_ms: config.frame_ms,
                         bitrate,
                     }),
-                    Control::Stop => on_event(Event::SenderStopped),
+                    Control::Stop => {
+                        sender_done = true;
+                        stream.ending = Some(Ending::PlayOut);
+                        on_event(Event::SenderStopped)
+                    }
                     Control::Mode(m) if m != mode => {
                         mode = m;
                         limits = opts.limits(m);
@@ -519,6 +558,29 @@ pub fn run(
         // buffer each time the device has drained one from its queue.
         while out.queued() < queue_target {
             pcm.clear();
+            // The stream is over. Its last frame fades out: a buffer that
+            // runs dry would be taken for packet loss, and the frames the
+            // codec makes up for those are heard as a burst of static.
+            if let Some(ending) = stream.ending {
+                if ending == Ending::Now || !stream.playing || stream.jitter.depth() <= 1 {
+                    if !stream.fade_out(&cfg, &mut pcm, on_event)? {
+                        pcm.resize(stream.frame_len, 0.0);
+                    }
+                    stream = Stream::new(&cfg, stream.buffer_target, queue_target)?;
+                } else {
+                    stream.next_frame(&mut pcm, on_event)?;
+                }
+                write_frame(
+                    &pcm,
+                    &mut resampler,
+                    &mut resampled,
+                    out,
+                    &stream.drift,
+                    opts.drift,
+                    &mut peak,
+                )?;
+                continue;
+            }
             // Short of target and running dry because of it: stretch the
             // stream with a concealed frame, at most one per STRETCH_INTERVAL
             // so each is a brief, isolated patch. A jitter target that rose
@@ -632,6 +694,7 @@ pub fn run(
                 let samples =
                     |secs: f64| (secs * cfg.sample_rate as f64) as usize * cfg.channels as usize;
                 if expected < goal {
+                    fade(&mut pcm, cfg.channels, |t| t);
                     pcm.splice(0..0, std::iter::repeat_n(0.0, samples(goal - expected)));
                 } else {
                     let mut surplus = samples(expected - goal);
@@ -641,6 +704,7 @@ pub fn run(
                         stream.next_frame(&mut pcm, on_event)?;
                     }
                     pcm.drain(..surplus.min(pcm.len()));
+                    fade(&mut pcm, cfg.channels, |t| t);
                 }
             }
             if kind == Next::Underrun {
@@ -718,10 +782,50 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    // Close before the goodbye below, so the sender knows at once.
     if let Some(s) = &session {
         s.close();
     }
+    // Leave the device on silence: cut mid-sound it clicks, and some keep
+    // what was in their own buffer and play it when next opened.
+    if stream.fade_out(&cfg, &mut pcm, on_event)? {
+        // In one go, through the resampler like every frame before.
+        pcm.resize(pcm.len() + samples_in(&cfg, CLOSING_SILENCE), 0.0);
+        write_frame(
+            &pcm,
+            &mut resampler,
+            &mut resampled,
+            out,
+            &stream.drift,
+            opts.drift,
+            &mut peak,
+        )?;
+        let since = Instant::now();
+        while !out.queued().is_zero() && since.elapsed() < CLOSING_WAIT {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     Ok(())
+}
+
+/// Silence played before the output is closed: more than a device's own
+/// buffer holds.
+const CLOSING_SILENCE: Duration = Duration::from_millis(60);
+/// Longest wait for the queue to play out when closing.
+const CLOSING_WAIT: Duration = Duration::from_millis(300);
+
+/// Interleaved samples in `d`.
+fn samples_in(cfg: &StreamConfig, d: Duration) -> usize {
+    (d.as_secs_f64() * cfg.sample_rate as f64) as usize * cfg.channels as usize
+}
+
+/// How a stream whose sender is gone ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// Once what is buffered has been played.
+    PlayOut,
+    /// With the next frame.
+    Now,
 }
 
 /// The device queue to keep: the mode's, or a device period plus
@@ -794,6 +898,8 @@ struct Stream {
     last_underrun: Option<Instant>,
     /// When a mode change raised the target (stretching may follow).
     raised: Option<Instant>,
+    /// The sender is gone: how to finish.
+    ending: Option<Ending>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -832,7 +938,26 @@ impl Stream {
             last_trim: Instant::now(),
             last_underrun: None,
             raised: None,
+            ending: None,
         })
+    }
+
+    /// The next frame, faded to silence, into `pcm`: the last one of this
+    /// stream. Returns false, with `pcm` empty, if nothing was playing.
+    fn fade_out(
+        &mut self,
+        cfg: &StreamConfig,
+        pcm: &mut Vec<f32>,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<bool> {
+        pcm.clear();
+        if !self.playing {
+            return Ok(false);
+        }
+        self.next_frame(pcm, on_event)?;
+        self.playing = false;
+        fade(pcm, cfg.channels, |t| 1.0 - t);
+        Ok(true)
     }
 
     /// Takes in one audio datagram.
@@ -920,6 +1045,17 @@ impl Stream {
                 Next::Underrun
             }
         })
+    }
+}
+
+/// Scales `pcm` by `gain`, given how far into it each sample is (up to 1):
+/// sound that starts or stops at once, mid-wave, clicks.
+fn fade(pcm: &mut [f32], channels: u16, gain: impl Fn(f32) -> f32) {
+    let ch = channels as usize;
+    let frames = pcm.len() / ch;
+    for (i, s) in pcm.chunks_mut(ch).enumerate() {
+        let g = gain((i + 1) as f32 / frames as f32);
+        s.iter_mut().for_each(|x| *x *= g);
     }
 }
 

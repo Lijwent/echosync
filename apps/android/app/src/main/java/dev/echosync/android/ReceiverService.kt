@@ -13,7 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 
-import android.provider.Settings
+import android.provider.Settings as SystemSettings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -63,7 +63,7 @@ class ReceiverService : Service(), ReceiverListener {
             ReceiverConfig(
                 configDir = filesDir.absolutePath,
                 name = deviceName(this),
-                port = PORT,
+                port = Settings(this).port.toUShort(),
                 mdns = true,
                 pair = false,
                 fixedBufferMs = null,
@@ -124,7 +124,11 @@ class ReceiverService : Service(), ReceiverListener {
                 )
             }
             is ReceiverEvent.Refused -> ReceiverState.update {
-                it.copy(message = "Refused ${event.address}: ${event.reason}")
+                it.copy(
+                    message = if ("not paired" in event.reason) {
+                        "A device that is not paired wants to send here (${event.address.substringBeforeLast(':')}). Pair it first."
+                    } else "Refused ${event.address}: ${event.reason}",
+                )
             }
             is ReceiverEvent.Connected -> {
                 ReceiverState.update { it.copy(sender = event.name, message = null) }
@@ -137,7 +141,12 @@ class ReceiverService : Service(), ReceiverListener {
             }
             is ReceiverEvent.Disconnected -> {
                 ReceiverState.update {
-                    it.copy(sender = null, status = null, stream = null, message = "Sender disconnected: ${event.reason}")
+                    val message = when (event.reason) {
+                        "closed by peer" -> "${it.sender} stopped sending"
+                        "not paired any more" -> null // forgotten here, on purpose
+                        else -> "Lost ${it.sender}: ${event.reason}"
+                    }
+                    it.copy(sender = null, status = null, stream = null, message = message)
                 }
                 notify("Waiting for a sender")
             }
@@ -145,7 +154,7 @@ class ReceiverService : Service(), ReceiverListener {
                 val rate = if (event.bitrateKbps > 0u) ", ${event.bitrateKbps} kbps" else ""
                 it.copy(stream = "${event.codec}, ${event.frameMs} ms frames$rate")
             }
-            is ReceiverEvent.SenderStopped -> ReceiverState.update { it.copy(message = "Sender stopped the stream") }
+            is ReceiverEvent.SenderStopped -> Unit // Disconnected follows
             is ReceiverEvent.Status -> {
                 val s = event.status
                 Log.i(TAG, "status: target=${s.targetMs}ms level=${s.levelMs}ms jitter=${"%.1f".format(s.jitterMs)}ms " +
@@ -197,13 +206,13 @@ class ReceiverService : Service(), ReceiverListener {
         const val ACTION_INVITE = "dev.echosync.android.INVITE"
         const val EXTRA_LINK = "link"
         const val EXTRA_RECORD_WAV = "record_wav"
-        val PORT: UShort = BuildConfig.RECEIVER_PORT.toUShort()
+
         private const val CHANNEL_ID = "receiver"
         private const val NOTIFICATION_ID = 1
 
         /** The name the user gave the phone, else its model. */
         fun deviceName(context: Context): String =
-            (Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            (SystemSettings.Global.getString(context.contentResolver, SystemSettings.Global.DEVICE_NAME)
                 ?.takeIf { it.isNotBlank() } ?: Build.MODEL) +
                 // The side-by-side test build runs next to the normal app.
                 (if (BuildConfig.APPLICATION_ID.endsWith(".test")) " (test)" else "")

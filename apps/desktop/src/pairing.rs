@@ -49,6 +49,9 @@ pub fn start(app: &AppHandle) {
                 )
                 .map_err(|e| e.to_string())
             });
+            if let Ok(Some(p)) = &result {
+                state.lock().set_forgot_us(p.fingerprint, false);
+            }
             // Stopped, and perhaps replaced by a later run: nothing to show.
             if !end(&app2, Some(id)) {
                 return;

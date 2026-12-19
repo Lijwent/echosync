@@ -266,6 +266,8 @@ pub enum Event {
     NotPaired {
         name: String,
         addr: SocketAddr,
+        /// It was paired with this device, and has removed it since.
+        forgot_us: Option<Fingerprint>,
     },
     /// The PIN was refused; another may be typed.
     PinRejected(RejectReason),
@@ -347,8 +349,8 @@ pub enum SendError {
     PinRequired(String),
     /// No answer at all from the receiver.
     NoAnswer {
-        target: String,
-        port: u16,
+        name: String,
+        addr: SocketAddr,
     },
     /// No receiver scanned the code in time.
     NotScanned,
@@ -378,11 +380,12 @@ impl std::fmt::Display for SendError {
                 Ok(())
             }
             SendError::PinRequired(e) => write!(f, "{e}"),
-            SendError::NoAnswer { target, port } => write!(
+            SendError::NoAnswer { name, addr } => write!(
                 f,
-                "no answer from {target}: check that echosync is running there and that \
-                 its firewall allows incoming UDP on port {port} (on Windows, allow \
-                 echosync.exe for the network's profile, Private or Public)"
+                "no answer from {name} ({addr}): is EchoSync receiving there? If it is, \
+                 its firewall must allow incoming UDP on port {} (on Windows, allow \
+                 echosync.exe for the network's profile, Private or Public)",
+                addr.port()
             ),
             SendError::NotScanned => write!(f, "no receiver scanned the code in time"),
             SendError::NoPin => write!(f, "no PIN entered"),
@@ -581,6 +584,11 @@ pub fn run(
         // Longest gap between two sends this second (sender-side stalls).
         let mut last_send: Option<Instant> = None;
         let mut max_send_gap = Duration::ZERO;
+        // Captured while connecting, or while waiting (minutes, perhaps) to
+        // be paired again: the receiver would play that old sound first.
+        if let Input::Capture(c) = &mut input {
+            c.discard();
+        }
         while !controls.stopped() && (frames == 0 || summary.frames < frames) {
             match &mut input {
                 Input::Capture(c) => c.read(&mut pcm)?,

@@ -566,6 +566,7 @@ dependencies = [
  "echosync-core",
  "echosync-net",
  "echosync-proto",
+ "tempfile",
 ]
 
 [[package]]

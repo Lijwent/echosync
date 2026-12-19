@@ -140,6 +140,18 @@ impl CapturedStream {
         Duration::from_secs_f64(frames as f64 / self.sample_rate as f64)
     }
 
+    /// Drops everything captured so far; the next read waits for new audio.
+    /// For a consumer that was away: what is buffered is from before.
+    pub fn discard(&mut self) {
+        let n = self.consumer.slots();
+        let n = n - n % self.channels as usize;
+        if let Ok(chunk) = self.consumer.read_chunk(n) {
+            chunk.commit_all();
+        }
+        self.stats.dropped_for_latency += (n / self.channels as usize) as u64;
+        self.anchor = None;
+    }
+
     fn check_backend(&self) -> std::io::Result<()> {
         match self.shared.error() {
             Some(msg) => Err(AudioError::Backend(msg).into()),
@@ -338,6 +350,19 @@ mod tests {
         s.read(&mut out).unwrap();
         assert_eq!(s.stats().dropped_for_latency, 390);
         assert_eq!(s.buffered(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn discard_leaves_only_new_audio() {
+        let (mut w, p) = CapturedStream::channel(&config());
+        let mut s = p.finish(Box::new(()));
+        w.push(&vec![0.1; 2 * 500]); // from before the consumer came back
+        s.discard();
+        assert_eq!(s.buffered(), Duration::ZERO);
+        w.push(&[0.7; 20]);
+        let mut out = [0.0; 20];
+        s.read(&mut out).unwrap();
+        assert_eq!(out, [0.7; 20]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Sending this PC's audio: runs `echosync_sender::run` on a thread and
 //! turns its events into messages for the window.
 
-use crate::state::{App, SenderRun, UiInput};
+use crate::state::{App, Found, SenderRun, UiInput};
 use crate::{pairing, qr_svg, show_window, tray};
 use echosync_audio::CaptureConfig;
 use echosync_net::Fingerprint;
@@ -21,6 +21,7 @@ pub fn start(app: &AppHandle) {
     let id = inner.next_id();
     let controls = Arc::new(Controls::new());
     let (tx, rx) = mpsc::channel();
+    let chosen = inner.settings.receiver.clone();
     let opts = SenderOptions {
         target: inner.settings.receiver.clone(),
         name: state.name.clone(),
@@ -47,9 +48,9 @@ pub fn start(app: &AppHandle) {
         .spawn(move || {
             let state = app2.state::<App>();
             let mut host = Gui::new(app2.clone(), "sender", id, rx, controls.clone());
-            let result = state.trust().and_then(|mut trust| {
+            let result = state.trust().map_err(Problem::other).and_then(|mut trust| {
                 echosync_sender::run(opts, &state.identity, &mut trust, &controls, &mut host)
-                    .map_err(describe)
+                    .map_err(|e| describe(e, chosen.as_deref(), &state.lock().found))
             });
             {
                 let mut inner = state.lock();
@@ -59,7 +60,10 @@ pub fn start(app: &AppHandle) {
             }
             let _ = app2.emit(
                 "sender",
-                json!({ "kind": "stopped", "error": result.err() }),
+                match result.err() {
+                    None => json!({ "kind": "stopped" }),
+                    Some(p) => json!({ "kind": "stopped", "error": p.text, "help": p.help }),
+                },
             );
             changed(&app2);
         })
@@ -108,16 +112,48 @@ pub fn changed(app: &AppHandle) {
     let _ = app.emit("state", ());
 }
 
-/// An error in words for the window.
-fn describe(e: echosync_sender::Error) -> String {
+/// Why sending ended, in words for the window.
+#[derive(Debug, PartialEq)]
+struct Problem {
+    text: String,
+    /// The "Help" section says more.
+    help: bool,
+}
+
+impl Problem {
+    fn other(text: String) -> Self {
+        Self { text, help: false }
+    }
+}
+
+/// Names the likely cause: `chosen` is the device picked (`None`:
+/// automatic), `found` those that say on the network that they receive.
+fn describe(e: echosync_sender::Error, chosen: Option<&str>, found: &[Found]) -> Problem {
+    let help = |text: String| Problem { text, help: true };
     match e.downcast_ref::<SendError>() {
-        Some(SendError::NoReceiver) => {
-            "No receiver found on the network. Start receiving on the other device.".into()
+        Some(SendError::NoReceiver) => help(
+            "No device is receiving. Open EchoSync on the other device and start receiving there."
+                .into(),
+        ),
+        Some(SendError::NoAnswer { name, .. } | SendError::NotFound(name)) => {
+            let name = chosen.unwrap_or(name);
+            let receiving = found.iter().any(|f| f.name.eq_ignore_ascii_case(name));
+            help(if receiving {
+                format!(
+                    "{name} is receiving, but does not answer this PC. Something on the \
+                     network or on {name} may be blocking the connection."
+                )
+            } else {
+                format!(
+                    "{name} is not receiving. Open EchoSync on it, start receiving, then try \
+                     again."
+                )
+            })
         }
         Some(SendError::SeveralReceivers(_)) => {
-            "Several receivers found: pick one under \"Send to\".".into()
+            Problem::other("Several receivers found: pick one under \"Send to\".".into())
         }
-        _ => e.to_string(),
+        _ => Problem::other(e.to_string()),
     }
 }
 
@@ -166,6 +202,15 @@ impl Gui {
 
 impl Host for Gui {
     fn event(&mut self, event: Event) {
+        if let Event::NotPaired {
+            forgot_us: Some(fp),
+            ..
+        } = &event
+        {
+            let state = self.app.state::<App>();
+            state.lock().set_forgot_us(*fp, true);
+            changed(&self.app);
+        }
         match &event {
             // Something to scan or type: bring the window up.
             Event::PairingCode { .. } | Event::NotPaired { .. } => {
@@ -178,10 +223,14 @@ impl Host for Gui {
             }
             Event::Connected {
                 name, fingerprint, ..
-            } => self.update(|s| {
-                s.connected = Some((name.clone(), *fingerprint));
-                s.pairing = false;
-            }),
+            } => {
+                let state = self.app.state::<App>();
+                state.lock().set_forgot_us(*fingerprint, false);
+                self.update(|s| {
+                    s.connected = Some((name.clone(), *fingerprint));
+                    s.pairing = false;
+                })
+            }
             Event::ConnectionLost(_) => self.update(|s| s.connected = None),
             _ => {}
         }
@@ -241,10 +290,16 @@ fn sender_event(event: Event) -> Value {
             ),
         ),
         Event::ReconnectFailed(e) => log("info", e),
-        Event::NotPaired { name, .. } => json!({
+        Event::NotPaired {
+            name, forgot_us, ..
+        } => json!({
             "kind": "not-paired",
             "receiver": name,
-            "text": format!("{name} is not paired with this PC yet."),
+            "text": if forgot_us.is_some() {
+                format!("{name} has removed this PC from its paired devices.")
+            } else {
+                format!("{name} is not paired with this PC yet.")
+            },
         }),
         Event::PinRejected(r) => log("pin-rejected", r.to_string()),
         Event::PairingCode {
@@ -266,9 +321,9 @@ fn sender_event(event: Event) -> Value {
                     scan this code.".to_string(),
                 CodeReason::NoPairedReceiver => "No paired device to send to yet. On the phone, \
                     open EchoSync, tap \"Pair a device\" and scan this code.".to_string(),
-                CodeReason::ForReceiver(r) => format!("{r} is not paired yet. If it is a phone, \
-                    tap \"Pair a device\" there and scan this code. If it is a computer, type \
-                    the PIN it shows."),
+                // After the "not-paired" event, which says why.
+                CodeReason::ForReceiver(_) => "If it is a phone, tap \"Pair a device\" there and \
+                    scan this code. If it is a computer, type the PIN it shows.".to_string(),
                 CodeReason::Renewed => "New code (the previous one still works for a few minutes).".into(),
             },
         }),
@@ -351,5 +406,34 @@ fn sender_event(event: Event) -> Value {
             })),
         }),
         Event::ConnectionLost(why) => log("lost", format!("Connection lost: {why}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_answer_names_the_likely_cause() {
+        let no_answer = || -> echosync_sender::Error {
+            SendError::NoAnswer {
+                name: "Living room".into(),
+                addr: "192.168.1.20:47000".parse().unwrap(),
+            }
+            .into()
+        };
+        let off = describe(no_answer(), Some("Living room"), &[]);
+        assert!(off.text.contains("is not receiving"), "{}", off.text);
+        assert!(off.help);
+        let found = [Found {
+            name: "living room".into(),
+            fingerprint: None,
+            paired: true,
+        }];
+        let blocked = describe(no_answer(), None, &found);
+        assert!(blocked.text.contains("does not answer"), "{}", blocked.text);
+        for p in [off, blocked] {
+            assert!(!p.text.to_lowercase().contains("firewall"), "{}", p.text);
+        }
     }
 }

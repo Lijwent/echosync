@@ -87,6 +87,10 @@ function render() {
 
   $("receive-toggle").checked = s.receiving;
   $("receive-on-start").checked = s.settings.receive_on_start;
+  if (document.activeElement !== $("port")) {
+    $("port").value = s.settings.port;
+    $("port-save").disabled = true;
+  }
   show($("invite-form"), s.receiving);
   if (!s.receiving) {
     showOwnPin(null);
@@ -175,20 +179,24 @@ function renderDevices(paired) {
     b.textContent = p.name;
     const small = document.createElement("span");
     small.className = "muted small";
-    small.textContent = p.sendingTo ? "Sending to it"
+    small.textContent = p.forgotUs ? "Not paired any more: it removed this PC"
+      : p.sendingTo ? "Sending to it"
       : p.playingFrom ? "Playing from it" : p.short;
+    if (p.forgotUs) li.className = "gone";
     name.append(b, small);
     // Also reverses the direction: the other side stops when this connects.
     const send = document.createElement("button");
     send.type = "button";
-    send.textContent = "Send";
-    send.title = p.online || p.sendingTo ? `Send this PC's audio to ${p.name}`
+    send.textContent = p.forgotUs ? "Pair again" : "Send";
+    send.title = p.forgotUs ? `Show a code for ${p.name} to scan`
+      : p.online || p.sendingTo ? `Send this PC's audio to ${p.name}`
       : `${p.name} is not receiving now: start receiving there first`;
     send.disabled = p.sendingTo;
     send.addEventListener("click", () => {
-      delete $("send-status").dataset.sticky;
+      clearSendProblem();
       error("");
-      invoke("send_to", { name: p.name });
+      if (p.forgotUs) invoke("start_pairing");
+      else invoke("send_to", { name: p.name });
     });
     const forget = document.createElement("button");
     forget.type = "button";
@@ -231,13 +239,18 @@ function closePairing() {
   showOwnPin(null);
 }
 
+/** Why a sender needs pairing, for the instructions that follow. */
+let notPaired = "";
+
 /** Events of "Pair a device", and of a sender that needs pairing. */
 function onPairing(e) {
   const panel = $("pairing");
   switch (e.kind) {
     case "code": {
       // A renewed code keeps the instructions of the first.
-      if (!e.renewed) $("pairing-text").textContent = e.text;
+      if (!e.renewed) {
+        $("pairing-text").textContent = e.receiver ? `${notPaired} ${e.text}` : e.text;
+      }
       $("pairing-qr").innerHTML = e.qr;
       $("pairing-qr").title = e.link;
       $("pairing-note").textContent = `The code changes every ${e.minutes} minutes.`;
@@ -274,13 +287,32 @@ function onPairingRun(e) {
 
 // ---- sender events -------------------------------------------------------
 
+/** Why sending ended: once, under the button that starts it. */
+function sendProblem(text, help) {
+  $("send-status").textContent = text;
+  $("send-status").dataset.sticky = "1";
+  show($("send-help"), help);
+  log(text, "error");
+}
+
+function clearSendProblem() {
+  delete $("send-status").dataset.sticky;
+  show($("send-help"), false);
+}
+
 function onSender(e) {
   if (e.text) log(e.text);
   onPairing(e);
   const status = $("send-status");
   switch (e.kind) {
-    case "connecting":
+    case "not-paired":
+      notPaired = e.text;
+      break;
     case "lost":
+      show($("send-stats"), false);
+      status.textContent = e.text;
+      break;
+    case "connecting":
       status.textContent = e.text;
       break;
     case "code":
@@ -308,12 +340,10 @@ function onSender(e) {
       if (!state.pairing) closePairing();
       show($("send-stats"), false);
       if (e.error) {
-        status.textContent = e.error;
-        status.dataset.sticky = "1";
-        error(e.error);
+        sendProblem(e.error, e.help);
       } else {
         status.textContent = "";
-        delete status.dataset.sticky;
+        clearSendProblem();
       }
       refresh();
       break;
@@ -351,7 +381,7 @@ function onReceiver(e) {
       if (e.error) {
         st.textContent = e.error;
         st.dataset.sticky = "1";
-        error(e.error);
+        log(e.error, "error");
       } else {
         delete st.dataset.sticky;
       }
@@ -363,8 +393,13 @@ function onReceiver(e) {
 
 // ---- controls ------------------------------------------------------------
 
+$("send-help").addEventListener("click", () => {
+  $("help").open = true;
+  $("help").scrollIntoView({ block: "start", behavior: "smooth" });
+});
+
 $("send-toggle").addEventListener("click", () => {
-  delete $("send-status").dataset.sticky;
+  clearSendProblem();
   error("");
   invoke(state.sending ? "stop_sending" : "start_sending");
 });
@@ -408,6 +443,24 @@ $("receive-toggle").addEventListener("change", (ev) => {
 
 $("receive-on-start").addEventListener("change", (ev) => {
   invoke("set_receive_on_start", { on: ev.target.checked });
+});
+
+$("port").addEventListener("input", () => {
+  const port = $("port").valueAsNumber;
+  $("port-save").disabled = !port || port === state.settings.port;
+  show($("port-message"), false);
+});
+$("port-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  delete $("receive-status").dataset.sticky;
+  $("port").blur();
+  try {
+    await invoke("set_port", { port: $("port").valueAsNumber });
+    $("port-save").disabled = true;
+  } catch (e) {
+    $("port-message").textContent = e;
+    show($("port-message"), true);
+  }
 });
 
 $("start-pairing").addEventListener("click", () => {

@@ -23,6 +23,8 @@ Done:
   playback and pushes it into the Rust sender. Android asks for the microphone
   permission once and for the capture each time. EchoSync's own playback is
   left out. It stops when the device it sends to starts sending here.
+- Settings: the UDP port to receive on, and "Start when the app opens"
+  (receives, or sends to the same device, whichever was last).
 
 Still to do:
 - `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones

@@ -1,6 +1,6 @@
 //! What the app knows: its settings, what runs, and the receivers around.
 
-use echosync_net::{Fingerprint, Identity, TrustStore, TRUST_FILE};
+use echosync_net::{Fingerprint, Identity, TrustStore, TrustedPeer, TRUST_FILE};
 use echosync_proto::PlaybackMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +25,8 @@ pub struct Settings {
     pub capture_app: Option<String>,
     /// The output received audio plays on; `None`: the default output.
     pub playback_device: Option<String>,
+    /// UDP port this PC receives on. Others learn it from the network.
+    pub port: u16,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             capture_device: None,
             capture_app: None,
             playback_device: None,
+            port: echosync_net::DEFAULT_PORT,
         }
     }
 }
@@ -109,6 +112,9 @@ pub struct Inner {
     pub receiver: Option<ReceiverRun>,
     pub pairing: Option<PairingRun>,
     pub found: Vec<Found>,
+    /// Paired devices that turned out to have removed this PC: to be paired
+    /// again before anything can be sent to them.
+    pub forgot_us: Vec<Fingerprint>,
     /// Set once the latest receiver thread has let go of the port.
     pub last_receiver: Option<Arc<std::sync::atomic::AtomicBool>>,
     next_id: u64,
@@ -118,6 +124,14 @@ impl Inner {
     pub fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Notes whether a paired device still knows this PC.
+    pub fn set_forgot_us(&mut self, device: Fingerprint, forgot: bool) {
+        self.forgot_us.retain(|f| *f != device);
+        if forgot {
+            self.forgot_us.push(device);
+        }
     }
 }
 
@@ -163,11 +177,15 @@ impl App {
     pub fn receivers(&self, inner: &Inner) -> Vec<(String, bool)> {
         let mut list: Vec<(String, bool)> = Vec::new();
         let paired = self.trust().map(|t| t.peers().to_vec()).unwrap_or_default();
+        let still = |p: &&TrustedPeer| !inner.forgot_us.contains(&p.fingerprint);
         let paired_names = paired.iter().map(|p| p.name.clone());
         let seen = inner.found.iter().map(|f| f.name.clone());
         for name in paired_names.chain(seen) {
             if !list.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-                let is_paired = paired.iter().any(|p| p.name.eq_ignore_ascii_case(&name));
+                let is_paired = paired
+                    .iter()
+                    .filter(still)
+                    .any(|p| p.name.eq_ignore_ascii_case(&name));
                 list.push((name, is_paired));
             }
         }
@@ -193,6 +211,7 @@ impl App {
                     "playingFrom": playing.is_some_and(|(_, f)| *f == p.fingerprint),
                     "fingerprint": p.fingerprint.to_string(),
                     "short": p.fingerprint.short(),
+                    "forgotUs": inner.forgot_us.contains(&p.fingerprint),
                     "online": inner.found.iter().any(|f| f.fingerprint == Some(p.fingerprint)),
                 })
             })
@@ -240,6 +259,7 @@ mod tests {
             capture_device: Some("Speakers".into()),
             capture_app: Some("firefox.exe".into()),
             playback_device: None,
+            port: 47123,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
@@ -249,6 +269,7 @@ mod tests {
         let s = Settings::load(&dir);
         assert_eq!(s.mode(), PlaybackMode::Media);
         assert_eq!(s.receiver, None);
+        assert_eq!(s.port, 47000);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -118,8 +118,13 @@ impl Host for Terminal {
                 reconnect: true,
             } => println!("reconnecting to {target}..."),
             Event::ReconnectFailed(e) => println!("  {e}"),
-            Event::NotPaired { name, addr } => {
-                println!("{name} ({addr}) is not paired with this device yet.")
+            Event::NotPaired {
+                name,
+                addr,
+                forgot_us: None,
+            } => println!("{name} ({addr}) is not paired with this device yet."),
+            Event::NotPaired { name, addr, .. } => {
+                println!("{name} ({addr}) has removed this device from its paired devices.")
             }
             Event::PinRejected(r) => println!("{r}"),
             Event::PairingCode {

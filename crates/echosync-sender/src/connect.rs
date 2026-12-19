@@ -533,10 +533,9 @@ impl Connector<'_> {
                     continue;
                 }
                 let mut target = discovered_target(&d);
-                if is_paired(self.trust, &d) {
-                    if pair_only {
-                        continue;
-                    }
+                // With `pair_only`, checked like any other: it may have
+                // forgotten this device and scanned the code to pair again.
+                if !pair_only && is_paired(self.trust, &d) {
                     // A paired receiver came online: no pairing needed.
                     if let Ok(s) = connect_any(self.id, self.trust, &target, &opts, None) {
                         self.host.event(Event::FoundPaired {
@@ -716,6 +715,7 @@ impl Connector<'_> {
                     self.host.event(Event::NotPaired {
                         name: target.name.clone(),
                         addr: target.addr,
+                        forgot_us: target.expected.filter(|fp| self.trust.is_trusted(fp)),
                     });
                 }
                 Err(NetError::Rejected(
@@ -727,11 +727,11 @@ impl Connector<'_> {
                 Err(e @ NetError::PinRequired { .. }) => {
                     return Err(SendError::PinRequired(e.to_string()).into())
                 }
-                // No QUIC answer at all: almost always a firewall on the receiver.
+                // No QUIC answer at all: not receiving, or behind a firewall.
                 Err(NetError::Timeout) => {
                     return Err(SendError::NoAnswer {
-                        target: target.to_string(),
-                        port: target.addr.port(),
+                        name: target.name.clone(),
+                        addr: target.addr,
                     }
                     .into())
                 }

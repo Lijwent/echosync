@@ -178,6 +178,21 @@ fn set_receive_on_start(app: AppHandle, on: bool) {
     save_settings(&app, |s| s.receive_on_start = on);
 }
 
+/// Receives on this port from now on.
+#[tauri::command]
+fn set_port(app: AppHandle, port: u16) -> Result<(), String> {
+    // Below are the system's own ports, which need privileges on Linux.
+    if port < 1024 {
+        return Err("Choose a port from 1024 to 65535.".into());
+    }
+    if app.state::<App>().lock().settings.port != port {
+        save_settings(&app, |s| s.port = port);
+        receiving::restart(&app);
+        sending::changed(&app);
+    }
+    Ok(())
+}
+
 /// The audio outputs, for "Capture from" and "Play to".
 #[tauri::command]
 fn list_outputs() -> Result<Vec<Value>, String> {
@@ -241,13 +256,25 @@ fn accept_invite(app: AppHandle, link: String) -> Result<String, String> {
 }
 
 /// Forgets a paired device (by its full fingerprint): it may not connect to
-/// this PC any more. A stream already running goes on.
+/// this PC any more. A stream from it or to it ends.
 #[tauri::command]
 fn forget(app: AppHandle, fingerprint: String) -> Result<(), String> {
     let state = app.state::<App>();
     let mut trust = state.trust()?;
     if trust.forget(&fingerprint).map_err(|e| e.to_string())? == 0 {
         return Err("no such device".into());
+    }
+    let sending_to_it = {
+        let mut inner = state.lock();
+        inner
+            .forgot_us
+            .retain(|f| trust.peers().iter().any(|p| p.fingerprint == *f));
+        let to = inner.sender.as_ref().and_then(|s| s.connected.as_ref());
+        to.is_some_and(|(_, f)| f.to_string() == fingerprint)
+    };
+    // The other way round, the receiver closes the connection itself.
+    if sending_to_it {
+        sending::stop(&app);
     }
     sending::changed(&app);
     Ok(())
@@ -306,6 +333,7 @@ fn main() {
             start_receiving,
             stop_receiving,
             set_receive_on_start,
+            set_port,
             list_outputs,
             list_apps,
             set_capture,

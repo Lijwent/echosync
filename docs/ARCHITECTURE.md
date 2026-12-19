@@ -779,6 +779,27 @@ away. In order:
    capture. Not tried: scanning with the camera, Android 14+ (Android 15+
    is said to end the capture when the phone locks), sending to the desktop
    app's window.
+   **Fixes from the first real use** (2026-12-19), Windows 11 → moto e22. ✅
+   - *A forgotten device kept playing.* Trust was only checked when a sender
+     connected. The listener now checks connected senders every 300 ms and
+     closes with its own code, so the sender can say why.
+   - *The PC still listed a phone that had removed it.* It now shows "Not
+     paired any more: it removed this PC", with "Pair again".
+   - *Old sound after pairing again.* While the sender waited to be paired,
+     its capture ring filled with the second of sound after the cut and kept
+     it. It is now emptied when a session starts. Checked with 440 Hz before
+     the cut and 880 Hz after: the phone played only 880 Hz.
+   - *Static when sending stops.* The phone's buffer ran dry, and the codec
+     made up frames as for packet loss. The receiver now plays what is
+     buffered and fades its last frame (10 ms). Streams also fade in, and the
+     output gets 60 ms of silence before it is closed.
+   - *Errors.* "X is not receiving" when it is not on the network, "does not
+     answer" when it says it is; shown once. The firewall is in "Help".
+   - *New settings.* The port to receive on (phone and desktop); on the phone,
+     "Start when the app opens": receives, or sends to the same device,
+     whichever was last. Android still asks before each sending.
+   Not tried: a paired device finding a changed port by itself (it relies on
+   mDNS, which does not reach the test VMs).
 5. **Latency reporting and playback modes.** Video players keep lip sync
    the same way they do with Bluetooth headphones: the audio is the clock.
    The player asks the audio system how late its samples are heard and holds

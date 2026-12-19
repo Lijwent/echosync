@@ -26,6 +26,7 @@ pub fn start(app: &AppHandle) {
     }
     let id = inner.next_id();
     let device = inner.settings.playback_device.clone();
+    let port = inner.settings.port;
     let controls = Arc::new(Controls::new());
     let finished = Arc::new(AtomicBool::new(false));
     let previous = inner.last_receiver.replace(finished.clone());
@@ -56,6 +57,7 @@ pub fn start(app: &AppHandle) {
             }
             let state = app2.state::<App>();
             let opts = ReceiverOptions {
+                bind: ([0, 0, 0, 0], port).into(),
                 name: state.name.clone(),
                 // Pairing has its own button, with a code for the phone.
                 pair: PairAtStart::Never,
@@ -147,6 +149,9 @@ fn set_playing(app: &AppHandle, id: u64, from: Option<(String, Fingerprint)>) {
         let sending_to = inner.sender.as_ref().and_then(|s| s.connected.as_ref());
         sending_to.is_some_and(|(_, to)| to == fp)
     });
+    if let Some((_, fp)) = &from {
+        inner.set_forgot_us(*fp, false);
+    }
     if let Some(r) = inner.receiver.as_mut().filter(|r| r.id == id) {
         r.playing = from;
     }
@@ -164,8 +169,10 @@ fn on_event(app: &AppHandle, id: u64, event: Event) {
         } => set_playing(app, id, Some((name.clone(), *fingerprint))),
         Event::Disconnected(_) => set_playing(app, id, None),
         // Paired by the PIN shown here: the panel has done its job.
-        Event::Paired { .. } => {
+        Event::Paired { fingerprint, .. } => {
             pairing::stop(app);
+            let state = app.state::<App>();
+            state.lock().set_forgot_us(*fingerprint, false);
             changed(app);
         }
         _ => {}

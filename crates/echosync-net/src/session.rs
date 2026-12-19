@@ -23,6 +23,11 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_REJECTED: u32 = 1;
 const CLOSE_PROTOCOL: u32 = 2;
+/// The peer was removed from the paired devices while connected.
+const CLOSE_UNPAIRED: u32 = 3;
+
+/// How often a connected sender is checked to be still paired.
+const TRUST_CHECK: Duration = Duration::from_millis(300);
 
 /// The network runtime. Global, so it is never dropped from inside one of its
 /// own tasks.
@@ -101,8 +106,15 @@ pub struct Session {
     datagrams_queued: AtomicU64,
     /// Longest gap between two received datagrams, in µs, since last taken.
     datagram_gap_us: Arc<AtomicU64>,
+    flags: Arc<Flags>,
+}
+
+#[derive(Default)]
+struct Flags {
     /// The peer sent a control message or audio after the setup.
-    active: Arc<AtomicBool>,
+    active: AtomicBool,
+    /// Closed here because the peer is not paired any more.
+    unpaired: AtomicBool,
 }
 
 impl Session {
@@ -126,9 +138,9 @@ impl Session {
             }
             let _ = send.finish();
         });
-        let active = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(Flags::default());
         let c = conn.clone();
-        let a = active.clone();
+        let f = flags.clone();
         rt().spawn(async move {
             let mut buf = [0u8; 2048];
             loop {
@@ -138,7 +150,7 @@ impl Session {
                             if in_tx.send(m).is_err() {
                                 return;
                             }
-                            a.store(true, Ordering::Release);
+                            f.active.store(true, Ordering::Release);
                         }
                         Ok(None) => break,
                         Err(_) => {
@@ -156,7 +168,7 @@ impl Session {
         let c = conn.clone();
         let datagram_gap_us = Arc::new(AtomicU64::new(0));
         let gap = datagram_gap_us.clone();
-        let a = active.clone();
+        let f = flags.clone();
         rt().spawn(async move {
             let mut last: Option<std::time::Instant> = None;
             while let Ok(d) = c.read_datagram().await {
@@ -168,7 +180,7 @@ impl Session {
                 if audio_tx.send(d).is_err() {
                     return;
                 }
-                a.store(true, Ordering::Release);
+                f.active.store(true, Ordering::Release);
             }
         });
         Self {
@@ -180,15 +192,39 @@ impl Session {
             audio_rx,
             datagrams_queued: AtomicU64::new(0),
             datagram_gap_us,
-            active,
+            flags,
         }
+    }
+
+    /// Closes the session once its peer is forgotten: pairing is what lets
+    /// it in, and that must hold for a running stream too.
+    fn close_when_unpaired(&self, shared: Arc<Mutex<Shared>>) {
+        let (conn, fp, flags) = (self.conn.clone(), self.peer.fingerprint, self.flags.clone());
+        rt().spawn(async move {
+            while timeout(TRUST_CHECK, conn.closed()).await.is_err() {
+                let trusted = {
+                    let mut s = shared.lock().unwrap();
+                    s.trust.refresh();
+                    s.trust.is_trusted(&fp)
+                };
+                if !trusted {
+                    flags.unpaired.store(true, Ordering::Release);
+                    conn.close(CLOSE_UNPAIRED.into(), b"not paired any more");
+                }
+            }
+        });
+    }
+
+    /// Whether this end closed the session because the peer was forgotten.
+    pub fn unpaired(&self) -> bool {
+        self.flags.unpaired.load(Ordering::Acquire)
     }
 
     /// Whether the peer sent anything since the session was set up. A sender
     /// that only pairs, or checks whether its code was scanned, connects and
     /// leaves without a word; one that streams announces its stream at once.
     pub fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.flags.active.load(Ordering::Acquire)
     }
 
     /// The longest gap between two audio datagrams as the network thread
@@ -258,6 +294,14 @@ impl Session {
         self.conn.close_reason().map(|e| match e {
             quinn::ConnectionError::ApplicationClosed(c) if c.error_code == CLOSE_NORMAL.into() => {
                 "closed by peer".to_string()
+            }
+            quinn::ConnectionError::ApplicationClosed(c)
+                if c.error_code == CLOSE_UNPAIRED.into() =>
+            {
+                "it removed this device from its paired devices".to_string()
+            }
+            quinn::ConnectionError::LocallyClosed if self.unpaired() => {
+                "not paired any more".to_string()
             }
             quinn::ConnectionError::TimedOut => "peer stopped responding".to_string(),
             quinn::ConnectionError::LocallyClosed => "closed".to_string(),
@@ -716,7 +760,10 @@ pub fn listen(
                     Err(e) => Err(conn_err(e)),
                 };
                 let event = match result {
-                    Ok(s) => ListenerEvent::Connected(s),
+                    Ok(s) => {
+                        s.close_when_unpaired(sh);
+                        ListenerEvent::Connected(s)
+                    }
                     // Not a refusal to report: the sender pairs next.
                     Err(NetError::Rejected(RejectReason::InviteReady)) => return,
                     Err(e) => ListenerEvent::Refused {

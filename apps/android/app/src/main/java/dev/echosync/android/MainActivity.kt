@@ -23,12 +23,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -40,10 +45,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -52,6 +63,8 @@ import dev.echosync.ffi.forgetDevice
 import dev.echosync.ffi.pairedDevices
 
 class MainActivity : ComponentActivity() {
+    private val settings by lazy { Settings(this) }
+
     /** A pairing link opened from another app, waiting for the user's OK. */
     private var linkToConfirm by mutableStateOf<String?>(null)
 
@@ -67,6 +80,7 @@ class MainActivity : ComponentActivity() {
             val (target, data) = sendTarget to result.data
             sendTarget = null
             if (Build.VERSION.SDK_INT >= 29 && result.resultCode == RESULT_OK && target != null && data != null) {
+                settings.lastSentTo = target
                 SenderService.start(this, target, data)
             }
         }
@@ -81,6 +95,8 @@ class MainActivity : ComponentActivity() {
         }
         ReceiverState.update { it.copy(paired = pairedDevices(filesDir.absolutePath)) }
         handleIntent(intent)
+        // Opened from the launcher, not turned around or brought back.
+        if (savedInstanceState == null && intent?.action == Intent.ACTION_MAIN) autoStart()
         setContent {
             val ctx = LocalContext.current
             val dark = isSystemInDarkTheme()
@@ -112,6 +128,8 @@ class MainActivity : ComponentActivity() {
                             ui = ui,
                             send = send,
                             name = ReceiverService.deviceName(this),
+                            settings = settings,
+                            onPort = ::changePort,
                             onStart = { startReceiver(null) },
                             onStop = { sendToService(ReceiverService.ACTION_STOP) },
                             onPair = { sendToService(ReceiverService.ACTION_PAIR) },
@@ -127,6 +145,8 @@ class MainActivity : ComponentActivity() {
                             onStopSending = ::stopSending,
                             onForget = { fp ->
                                 forgetDevice(filesDir.absolutePath, fp)
+                                // The receiver closes a stream from it itself.
+                                if (send.fingerprint == fp) stopSending()
                                 ReceiverState.update { it.copy(paired = pairedDevices(filesDir.absolutePath)) }
                             },
                         )
@@ -207,7 +227,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Starts what ran last, if the user wants that and nothing runs. */
+    private fun autoStart() {
+        if (!settings.autoStart || ReceiverState.ui.value.running || SenderState.ui.value.target != null) return
+        val target = settings.lastSentTo
+        if (target != null && Build.VERSION.SDK_INT >= 29) sendTo(target) else startReceiver(null)
+    }
+
+    /** Receives on another port, at once if the receiver runs. */
+    private fun changePort(port: Int) {
+        settings.port = port
+        if (ReceiverState.ui.value.running) {
+            stopService(Intent(this, ReceiverService::class.java))
+            startReceiver(null)
+        }
+    }
+
     private fun startReceiver(recordWav: String?) {
+        settings.lastSentTo = null
         val i = Intent(this, ReceiverService::class.java)
         recordWav?.let { i.putExtra(ReceiverService.EXTRA_RECORD_WAV, it) }
         ContextCompat.startForegroundService(this, i)
@@ -225,6 +262,8 @@ private fun Screen(
     ui: UiState,
     send: SendState,
     name: String,
+    settings: Settings,
+    onPort: (Int) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onPair: () -> Unit,
@@ -307,6 +346,69 @@ private fun Screen(
                     }
                     TextButton(onClick = { onForget(p.fingerprint) }) { Text("Forget") }
                 }
+            }
+        }
+
+        SettingsCard(settings, canSend = onSend != null, onPort)
+    }
+}
+
+@Composable
+private fun SettingsCard(settings: Settings, canSend: Boolean, onPort: (Int) -> Unit) {
+    var auto by remember { mutableStateOf(settings.autoStart) }
+    var port by remember { mutableStateOf(settings.port) }
+    var typed by remember { mutableStateOf(port.toString()) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Settings", style = MaterialTheme.typography.titleMedium)
+            Row(
+                Modifier.fillMaxWidth().toggleable(auto, role = Role.Switch) {
+                    auto = it
+                    settings.autoStart = it
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Start when the app opens")
+                    Text(
+                        if (canSend) "Receives, or sends to the same device, whichever you did last. Android asks before each sending."
+                        else "Starts receiving.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = auto, onCheckedChange = null)
+            }
+            val value = typed.toIntOrNull()?.takeIf { it in Settings.PORTS }
+            val apply = {
+                if (value != null && value != port) {
+                    port = value
+                    onPort(value)
+                }
+                keyboard?.hide()
+                focus.clearFocus()
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = typed,
+                    onValueChange = { t -> typed = t.filter(Char::isDigit).take(5) },
+                    label = { Text("Port to receive on (UDP)") },
+                    isError = value == null,
+                    supportingText = if (value == null) {
+                        { Text("From ${Settings.PORTS.first} to ${Settings.PORTS.last}") }
+                    } else null,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { apply() }),
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = apply, enabled = value != null && value != port) { Text("Change") }
             }
         }
     }
