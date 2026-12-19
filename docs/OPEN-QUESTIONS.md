@@ -22,7 +22,17 @@ Decisions and checks that need a person. Remove an entry once it is settled
   encrypted connection to a paired device. `send --no-player` turns it off;
   the apps have no switch for it. Add one?
 
+- **The French texts** are mine: please read them once, in the window and on
+  the phone. "Associer" was taken for "pair", "Direct" for "live".
+- **The phone's colours** are now the app's green, like the desktop, instead
+  of the ones Android takes from the wallpaper. Fine?
+
 ## To check
+
+- **A screen reader** (Narrator, TalkBack): names, headings and
+  announcements are in place, but were only checked by reading the trees.
+- **Android 8**: a crash there was fixed without a device to try it on.
+
 
 - **Headphone buttons with real headphones** on the phone (Bluetooth and
   wired): tested with the same key events, sent by adb.

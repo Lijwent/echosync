@@ -28,8 +28,15 @@ Done:
   headphone buttons) and as a card in the app. The phone's media volume is
   shown on the computer and can be set from there; while sending, the app
   has a slider for the other device's volume.
-- Settings: the UDP port to receive on, and "Start when the app opens"
-  (receives, or sends to the same device, whichever was last).
+- Settings: language, appearance (light, dark), the UDP port to receive on,
+  and "Start when the app opens" (receives, or sends to the same device,
+  whichever was last).
+- Texts are in `res/values/strings.xml` and `res/values-fr/`. To add a
+  language: translate the file to `res/values-XX/`, then add XX to
+  `Language.CODES` and `res/xml/locales.xml`. Android 13+ also lists the
+  app's languages in its own settings; before, the app keeps the choice.
+- Colours are in `Theme.kt`, the same as the desktop's; a test of the
+  desktop app compares them.
 
 Still to do:
 - `NsdManager` discovery, if the Rust mDNS turns out unreliable on phones
@@ -41,6 +48,9 @@ cd apps/android
 ./gradlew assembleDebug          # builds the Rust .so (both ABIs), the bindings, the APK
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+`./gradlew lintDebug` must pass: it catches missing translations and calls
+that older Android versions do not have.
 
 Gradle runs `cargo ndk … -P 26 build --release -p echosync-ffi` into
 `app/src/main/jniLibs/` (git-ignored), then generates the Kotlin bindings into

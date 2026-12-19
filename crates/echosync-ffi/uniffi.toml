@@ -1,3 +1,8 @@
 [bindings.kotlin]
 package_name = "dev.echosync.ffi"
 cdylib_name = "echosync_ffi"
+# Android 8 (API 26) has neither Reference.reachabilityFence (API 28) nor
+# java.lang.ref.Cleaner (33). Without these two lines the app would crash
+# there at its first call; Android lint reports it.
+java_8_compatible = true
+android = true

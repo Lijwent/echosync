@@ -21,7 +21,10 @@ too; add new ones the same way.
 - Before a commit: `cargo fmt`, `cargo clippy --workspace --all-targets --
   -D warnings`, `cargo test --workspace`. Tests must pass on Linux and on
   Windows. For `apps/desktop` (its own workspace), the same three from
-  that directory.
+  that directory. For `apps/android`, `./gradlew lintDebug`.
+- **Texts the user sees** exist in every language: `apps/desktop/ui/lang/`
+  and `apps/android/app/src/main/res/values*`, with the same wording in both
+  apps. Tests and lint fail when one is missing.
 - Don't commit `apps/android/local.properties` or
   `apps/android/app/src/main/jniLibs` (machine-specific / built).
 - Prose (docs, comments, commit messages): plain, concrete, short sentences.
@@ -78,11 +81,14 @@ too; add new ones the same way.
   and port forwards are not recorded here: if they are not already known
   in the session, ask the user for them.
 
-## Where things stand (2026-12-18)
+## Where things stand (2026-12-19)
 
 - M0–M3 done. M4 (Android receiver) works, with the screen off too.
   Optimisation of long Wi‑Fi holes is paused until M5 is done; open items
   are listed under M4 in the roadmap.
-- M5 (desktop app) is next, on branch `m5-desktop`: follow the M5 plan in
-  ARCHITECTURE.md. It starts with the `echosync-sender` crate, then the
-  Tauri app with a plain HTML/JS frontend (no Node).
+- M5 (desktop app), on branch `m5-desktop`: steps 1–6 are built, plus remote
+  control (media keys, titles, volume) and one interface for both apps
+  (languages, light and dark). What is left is the exit test (step 7), which
+  needs a person.
+- Decisions and checks waiting for the user: `docs/OPEN-QUESTIONS.md`. Add
+  to it instead of stopping when something needs them.

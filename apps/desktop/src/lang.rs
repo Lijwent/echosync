@@ -177,19 +177,47 @@ mod tests {
         assert_eq!(pick("en", &system(&["fr"])), 0);
     }
 
+    const LIGHT: &str = "\n:root {";
+    const DARK: &str = "\n:root[data-theme=\"dark\"] {";
+
+    /// The colours in `ui/style.css`, by name.
+    fn palette(start: &str) -> BTreeMap<&'static str, &'static str> {
+        let css = include_str!("../ui/style.css");
+        let (_, block) = css.split_once(start).expect("the palette");
+        let (block, _) = block.split_once('}').unwrap();
+        block
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("--")?.split_once(": "))
+            .filter_map(|(name, v)| Some((name, v.split_once(';')?.0)))
+            .collect()
+    }
+
+    /// The phone has the same colours.
+    #[test]
+    fn phone_has_the_same_colours() {
+        let kotlin = include_str!("../../android/app/src/main/java/dev/echosync/android/Theme.kt");
+        for (name, start) in [("Light", LIGHT), ("Dark", DARK)] {
+            let (_, block) = kotlin
+                .split_once(&format!("val {name} = Palette("))
+                .unwrap();
+            let (block, _) = block.split_once("\n)").unwrap();
+            for (colour, hex) in palette(start) {
+                // accent-text is accentText there.
+                let mut words = colour.split('-');
+                let mut camel = words.next().unwrap().to_string();
+                for w in words {
+                    camel.push_str(&w[..1].to_uppercase());
+                    camel.push_str(&w[1..]);
+                }
+                let line = format!("{camel} = Color(0xFF{})", hex[1..].to_uppercase());
+                assert!(block.contains(&line), "{name}: no {line}");
+            }
+        }
+    }
+
     /// WCAG contrast of the colours used together in `ui/style.css`.
     #[test]
     fn colours_are_readable() {
-        let css = include_str!("../ui/style.css");
-        let palette = |start: &str| -> BTreeMap<&str, &str> {
-            let (_, block) = css.split_once(start).expect("the palette");
-            let (block, _) = block.split_once('}').unwrap();
-            block
-                .lines()
-                .filter_map(|l| l.trim().strip_prefix("--")?.split_once(": "))
-                .filter_map(|(name, v)| Some((name, v.split_once(';')?.0)))
-                .collect()
-        };
         let luminance = |hex: &str| -> f64 {
             let channel = |i: usize| {
                 let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
@@ -210,7 +238,7 @@ mod tests {
             ("danger", "card", 4.5),
             ("edge", "card field", 3.0),
         ];
-        for start in ["\n:root {", "\n:root[data-theme=\"dark\"] {"] {
+        for start in [LIGHT, DARK] {
             let colours = palette(start);
             for (front, backs, least) in pairs {
                 for back in backs.split(' ') {

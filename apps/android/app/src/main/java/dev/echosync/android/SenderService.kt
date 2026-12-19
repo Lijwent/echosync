@@ -10,6 +10,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -27,6 +28,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import dev.echosync.ffi.Sender
+import dev.echosync.ffi.SendProblem
 import dev.echosync.ffi.SenderConfig
 import dev.echosync.ffi.SenderEvent
 import dev.echosync.ffi.SenderListener
@@ -109,6 +111,10 @@ class SenderService : Service() {
             if (run == null) stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_REFRESH) {
+            if (run == null) stopSelf() else refresh()
+            return START_NOT_STICKY
+        }
         val consent = intent?.let { IntentCompat.getParcelableExtra(it, EXTRA_CONSENT, Intent::class.java) }
         if (intent?.action == ACTION_STOP || target == null || consent == null) {
             stopSelf()
@@ -120,7 +126,7 @@ class SenderService : Service() {
         // Android 14+: the projection may only start from a running
         // foreground service of this type.
         ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, notification("Connecting to $target"),
+            this, NOTIFICATION_ID, notification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
         )
         if (awake == null) awake = KeepAwake(this, "sender")
@@ -136,7 +142,7 @@ class SenderService : Service() {
             run = Run(projection, target)
         } catch (e: Exception) {
             Log.e(TAG, "cannot capture", e)
-            SenderState.update { SendState(error = "Cannot capture this phone's sound: ${e.message}") }
+            SenderState.update { SendState(error = Message(R.string.send_cannot_capture, e.message.orEmpty()).asError()) }
             stopSelf()
         }
         return START_NOT_STICKY
@@ -147,25 +153,35 @@ class SenderService : Service() {
             is SenderEvent.Connecting -> Unit
             is SenderEvent.Connected -> {
                 SenderState.update {
-                    it.copy(target = event.name, connected = true, fingerprint = event.fingerprint, status = null)
+                    it.copy(target = event.name, connected = true, reconnecting = false, fingerprint = event.fingerprint, status = null)
                 }
-                notify("Sending to ${event.name}")
+                refresh()
             }
             is SenderEvent.Volume -> SenderState.update { it.copy(volume = event.percent.toInt()) }
             is SenderEvent.ConnectionLost -> {
-                SenderState.update { it.copy(connected = false, volume = null, status = "Connection lost, reconnecting") }
-                notify("Reconnecting to ${SenderState.ui.value.target}")
+                SenderState.update { it.copy(connected = false, reconnecting = true, volume = null, status = null) }
+                refresh()
             }
             is SenderEvent.Status -> {
                 val s = event.status
-                val line = "%.0f kbps, round trip %.1f ms".format(s.kbps, s.rttMs) +
-                    (s.underruns?.let { ", $it dropouts" } ?: "")
-                Log.i(TAG, "sending: $line, captured=${"%.3f".format(s.captured)}")
+                Log.i(TAG, "sending: kbps=${"%.0f".format(s.kbps)} rtt=${"%.1f".format(s.rttMs)}ms " +
+                    "underruns=${s.underruns} captured=${"%.3f".format(s.captured)}")
+                val line = s.underruns?.let { Message(R.string.send_status_dropouts, s.kbps, s.rttMs, it.toInt()) }
+                    ?: Message(R.string.send_status, s.kbps, s.rttMs)
                 SenderState.update { it.copy(status = line) }
             }
             is SenderEvent.Stopped -> {
-                event.error?.let { Log.e(TAG, "sender stopped: $it") }
-                SenderState.update { SendState(error = event.error) }
+                event.problem?.let { Log.e(TAG, "sender stopped: $it") }
+                SenderState.update {
+                    val name = it.target.orEmpty()
+                    val error = when (val p = event.problem) {
+                        null -> null
+                        is SendProblem.NotPaired -> Message(R.string.send_not_paired, name)
+                        is SendProblem.NotReceiving -> Message(R.string.send_not_receiving, name)
+                        is SendProblem.Other -> Message(R.string.send_failed, p.reason)
+                    }
+                    SendState(error = error?.asError())
+                }
                 stopSelf()
             }
         }
@@ -204,9 +220,10 @@ class SenderService : Service() {
             .build()
     }
 
-    private fun notification(text: String): Notification {
+    private fun notification(): Notification {
+        val state = SenderState.ui.value
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, getString(R.string.channel_sending), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_ID, text(R.string.channel_sending), NotificationManager.IMPORTANCE_LOW),
         )
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
@@ -217,21 +234,30 @@ class SenderService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_echosync)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
+            .setContentText(text(state.headline, state.target.orEmpty()))
             .setContentIntent(open)
-            .addAction(0, "Stop", stop)
+            .addAction(0, text(R.string.send_stop), stop)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
     }
 
-    private fun notify(text: String) =
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+    /** Brings the notification up to date. */
+    private fun refresh() =
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+
+    /** The system's language, or the app's on Android 13+. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (run != null) refresh()
+    }
 
     companion object {
         private const val TAG = "EchoSync"
         private const val ACTION_STOP = "dev.echosync.android.STOP_SENDING"
         private const val ACTION_VOLUME = "dev.echosync.android.VOLUME"
+        /** The app's language changed. */
+        const val ACTION_REFRESH = "dev.echosync.android.REFRESH_SENDING"
         private const val EXTRA_PERCENT = "percent"
         private const val EXTRA_TARGET = "target"
         private const val EXTRA_CONSENT = "consent"

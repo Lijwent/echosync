@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -30,6 +29,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -56,7 +59,7 @@ const val INVITE_PREFIX = "echosync://pair?"
 fun QrScanner(onCode: (String) -> Unit, onCancel: () -> Unit) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
-    var hint by remember { mutableStateOf<String?>(null) }
+    var hint by remember { mutableStateOf<Message?>(null) }
     val done = remember { AtomicBoolean(false) }
     val analysisThread = remember { Executors.newSingleThreadExecutor() }
 
@@ -86,14 +89,14 @@ fun QrScanner(onCode: (String) -> Unit, onCancel: () -> Unit) {
                         if (text.startsWith(INVITE_PREFIX)) {
                             if (done.compareAndSet(false, true)) view.post { onCode(text) }
                         } else {
-                            view.post { hint = "That is not an EchoSync pairing code" }
+                            view.post { hint = Message(R.string.pair_not_a_code) }
                         }
                     })
                     provider.unbindAll()
                     try {
                         provider.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                     } catch (e: Exception) {
-                        hint = "Camera unavailable: ${e.message}"
+                        hint = Message(R.string.pair_no_camera, e.message.orEmpty())
                     }
                 }, ContextCompat.getMainExecutor(ctx))
                 view
@@ -117,11 +120,18 @@ fun QrScanner(onCode: (String) -> Unit, onCancel: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                "Choose \"Pair a device\" in EchoSync on the PC, and point the camera at its code",
+                stringResource(R.string.pair_scan),
                 color = Color.White, textAlign = TextAlign.Center,
+                // Nothing else is said when the camera opens.
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
-            hint?.let { Text(it, color = MaterialTheme.colorScheme.errorContainer, textAlign = TextAlign.Center) }
-            Button(onClick = onCancel) { Text("Cancel") }
+            hint?.let {
+                Text(
+                    it.text(), color = Color(0xFFFBBF24), textAlign = TextAlign.Center,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Assertive },
+                )
+            }
+            Button(onClick = onCancel) { Text(stringResource(R.string.pair_cancel)) }
         }
     }
 }

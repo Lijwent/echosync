@@ -948,6 +948,26 @@ headphones can do, between two devices:
   volume key shows on the PC after 65 ms. Also checked: Windows → Windows
   and Windows → Ubuntu. Not tried: real Bluetooth headphones.
 
+**One interface, as built** (2026-12-19). The window and the phone app have
+the same parts, words and colours:
+
+- *Languages:* English and French, following the system unless chosen in the
+  app. The desktop keeps its texts in one JSON file per language, for the
+  window and for Rust; the phone in Android's own resources. What an event
+  means is decided in Rust (`SendProblem`), its words in the app. Adding a
+  language is one file and one line on each (see the two READMEs).
+- *Appearance:* light and dark, with one palette. A desktop test computes the
+  contrast of the colours used together (4.5:1 for text, 3:1 for outlines of
+  controls) and checks that the phone has the same ones. The phone no longer
+  takes its colours from the wallpaper.
+- *Accessibility:* names for every control, headings, state changes read out,
+  full keyboard use on the desktop, 200 % text on both. Checked by reading
+  the trees and screenshots, not with a screen reader.
+- *Found on the way:* the Kotlin bindings called methods that Android 8 does
+  not have, so the app would have crashed there. Two lines in `uniffi.toml`
+  fix it, and `./gradlew lintDebug` now passes (it found this). Not run on an
+  Android 8 device.
+
 The tray app is also where the coordinator of the rooms idea would live
 later, using the control stream described there.
 

@@ -21,13 +21,13 @@ data class UiState(
     /** Name of the sender currently streaming. */
     val sender: String? = null,
     /** Codec and frame size of the current stream. */
-    val stream: String? = null,
+    val stream: Message? = null,
     val status: ReceiverStatus? = null,
     /** What the sender's media player plays. */
     val player: RemotePlayer? = null,
     val discoverable: Boolean = true,
     /** Last error or notable event. */
-    val message: String? = null,
+    val message: Message? = null,
     val paired: List<PairedDevice> = emptyList(),
 )
 

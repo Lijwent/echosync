@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mêmes mots que l'application de bureau (apps/desktop/ui/lang/fr.json). -->
+<resources>
+    <string name="channel_receiving">Réception du son</string>
+    <string name="channel_sending">Envoi du son</string>
+
+    <string name="receive_title">Recevoir sur ce téléphone</string>
+    <string name="receive_start">Commencer à recevoir</string>
+    <string name="receive_stop">Arrêter de recevoir</string>
+    <string name="receive_off">Désactivé</string>
+    <string name="receive_waiting">En attente d\'un envoi.</string>
+    <string name="receive_playing_from">Lecture depuis %1$s.</string>
+    <string name="receive_listening">En écoute sur %1$s.</string>
+    <string name="receive_not_discoverable">Invisible sur le réseau\u00A0: il faut donner cette adresse aux autres appareils.</string>
+    <string name="receive_stream">%1$s, trames de %2$d ms</string>
+    <string name="receive_stream_rate">%1$s, trames de %2$d ms, %3$d kbit/s</string>
+
+    <string name="player_previous">Précédent</string>
+    <string name="player_play">Lecture</string>
+    <string name="player_pause">Pause</string>
+    <string name="player_next">Suivant</string>
+
+    <string name="send_title">Envoyer le son de ce téléphone</string>
+    <string name="send_connecting">Connexion à %1$s…</string>
+    <string name="send_reconnecting">Connexion perdue, reconnexion à %1$s…</string>
+    <string name="send_sending_to">Envoi vers %1$s.</string>
+    <string name="send_status">%1$.0f kbit/s, aller-retour %2$.1f ms</string>
+    <string name="send_status_dropouts">%1$.0f kbit/s, aller-retour %2$.1f ms, coupures\u00A0: %3$d</string>
+    <string name="send_volume">Volume là-bas</string>
+    <string name="send_stop">Arrêter l\'envoi</string>
+    <string name="send_needs_mic">Android range la capture du son de ce téléphone sous l\'autorisation du micro\u00A0: l\'envoi en a besoin.</string>
+    <string name="send_cannot_capture">Impossible de capturer le son de ce téléphone\u00A0: %1$s</string>
+    <string name="send_not_receiving">%1$s ne répond pas. Activez-y la réception, puis réessayez.</string>
+    <string name="send_not_paired">%1$s n\'est plus associé à ce téléphone\u00A0: associez-les de nouveau.</string>
+    <string name="send_failed">L\'envoi s\'est arrêté\u00A0: %1$s</string>
+
+    <string name="devices_title">Appareils associés</string>
+    <string name="devices_none">Aucun pour l\'instant. Choisissez «\u00A0Associer un appareil\u00A0» ici et sur l\'ordinateur, puis scannez le code qu\'il affiche. Une fois associés, le son peut aller dans les deux sens.</string>
+    <string name="devices_send">Envoyer</string>
+    <string name="devices_send_hint">Envoyer le son de ce téléphone vers %1$s</string>
+    <string name="devices_forget">Oublier</string>
+    <string name="devices_forget_sure">Oublier\u00A0?</string>
+    <string name="devices_forget_hint">Oublier %1$s</string>
+    <string name="devices_forget_sure_hint">Vraiment oublier %1$s\u00A0?</string>
+
+    <string name="pair_title">Associer un appareil</string>
+    <string name="pair_use_pin">Utiliser un code PIN</string>
+    <string name="pair_pin_title">Associer avec un code PIN</string>
+    <string name="pair_pin_how">Sur le PC, choisissez «\u00A0Associer un appareil\u00A0», puis «\u00A0Avec un autre ordinateur\u00A0», et saisissez ce code PIN\u00A0:</string>
+    <string name="pair_pin_cli">ou\u00A0: %1$s</string>
+    <string name="pair_accept">Associer</string>
+    <string name="pair_cancel">Annuler</string>
+    <string name="pair_confirm_title">Associer %1$s\u00A0?</string>
+    <string name="pair_confirm_unknown">cet appareil</string>
+    <string name="pair_confirm">Identifiant %1$s. Continuez seulement si vous venez de scanner le code sur votre propre PC.</string>
+    <string name="pair_scan">Choisissez «\u00A0Associer un appareil\u00A0» dans EchoSync sur le PC, et visez son code avec l\'appareil photo</string>
+    <string name="pair_needs_camera">Le scan a besoin de l\'autorisation de l\'appareil photo.</string>
+    <string name="pair_no_camera">Appareil photo indisponible\u00A0: %1$s</string>
+    <string name="pair_not_a_code">Ce n\'est pas un code d\'association EchoSync.</string>
+    <string name="pair_pairing">Association avec %1$s…</string>
+    <string name="pair_paired">Associé à %1$s.</string>
+    <string name="pair_confirm_there">Confirmez sur %1$s pour terminer l\'association.</string>
+    <string name="pair_waiting">En attente que %1$s trouve ce téléphone.</string>
+    <string name="pair_new_pin">Trop de mauvais codes PIN\u00A0: nouveau code.</string>
+    <string name="pair_unknown_sender">Un appareil non associé veut envoyer du son ici (%1$s). Associez-le d\'abord.</string>
+
+    <string name="log_refused">%1$s refusé\u00A0: %2$s</string>
+    <string name="log_stopped_sending">%1$s a arrêté l\'envoi.</string>
+    <string name="log_lost">Connexion avec %1$s perdue\u00A0: %2$s</string>
+    <string name="log_mdns">Invisible sur le réseau\u00A0: %1$s</string>
+    <string name="log_stopped">La réception s\'est arrêtée\u00A0: %1$s</string>
+
+    <string name="stat_title">Flux</string>
+    <string name="stat_buffer">Tampon</string>
+    <string name="stat_buffer_value">%1$d / %2$d ms (%3$s)</string>
+    <string name="stat_jitter">Gigue</string>
+    <string name="stat_jitter_value">%1$.1f ms, pic %2$.0f ms</string>
+    <string name="stat_drift">Dérive d\'horloge</string>
+    <string name="stat_drift_value">%1$+.0f ppm</string>
+    <string name="stat_round_trip">Aller-retour</string>
+    <string name="stat_round_trip_value">%1$.1f ms</string>
+    <string name="stat_bitrate">Débit</string>
+    <string name="stat_bitrate_value">%1$.0f kbit/s</string>
+    <string name="stat_dropouts">Coupures</string>
+    <string name="stat_concealed">Masquées</string>
+    <string name="stat_concealed_value">%1$d perdues, %2$d étirées, %3$d rognées</string>
+    <string name="stat_device">Manques de la sortie</string>
+    <string name="stat_device_value">%1$d ms</string>
+    <string name="mode_media">Média</string>
+    <string name="mode_live">Direct</string>
+
+    <string name="settings_title">Réglages</string>
+    <string name="settings_language">Langue</string>
+    <string name="settings_theme">Apparence</string>
+    <string name="settings_system">Comme le système</string>
+    <string name="settings_theme_light">Claire</string>
+    <string name="settings_theme_dark">Sombre</string>
+    <string name="settings_auto_start">Démarrer à l\'ouverture de l\'application</string>
+    <string name="settings_auto_start_send">Reçoit, ou envoie au même appareil, selon ce que vous avez fait en dernier. Android demande confirmation avant chaque envoi.</string>
+    <string name="settings_auto_start_receive">Commence à recevoir.</string>
+    <string name="settings_port">Port de réception (UDP)</string>
+    <string name="settings_port_change">Changer</string>
+    <string name="settings_port_range">Choisissez un port entre %1$d et %2$d.</string>
+
+    <string name="help_title">Aide</string>
+    <string name="help_show">Afficher</string>
+    <string name="help_hide">Masquer</string>
+    <string name="help_no_answer">L\'autre appareil ne reçoit pas, ou ne répond pas</string>
+    <string name="help_no_answer_1">1. Ouvrez EchoSync sur l\'autre appareil et activez-y la réception\u00A0: «\u00A0Recevoir sur ce PC\u00A0» sur un ordinateur, «\u00A0Commencer à recevoir\u00A0» sur un téléphone.</string>
+    <string name="help_no_answer_2">2. Connectez les deux appareils au même réseau. Un Wi-Fi invité isole souvent les appareils, et un VPN peut les cacher l\'un à l\'autre.</string>
+    <string name="help_no_answer_3">3. S\'il ne répond toujours pas, son pare-feu bloque peut-être EchoSync. Sous Windows, la fenêtre d\'EchoSync le signale et propose de l\'autoriser.</string>
+    <string name="help_pair_again">L\'autre appareil demande à être associé de nouveau</string>
+    <string name="help_pair_again_1">L\'un des deux a retiré l\'autre. Choisissez «\u00A0Associer un appareil\u00A0» sur les deux et scannez le code.</string>
+    <string name="help_late">Le son d\'une vidéo arrive en retard</string>
+    <string name="help_late_1">Choisissez le mode «\u00A0Direct\u00A0» sur l\'ordinateur pour le délai le plus court. Son aide explique comment régler le délai dans un lecteur vidéo.</string>
+    <string name="help_silent">On n\'entend rien d\'une application de ce téléphone</string>
+    <string name="help_silent_1">Certaines applications empêchent la capture de leur son, et les appels ne sont jamais capturés.</string>
+    <string name="help_port">Changer le port</string>
+    <string name="help_port_1">Utile seulement si un autre programme s\'en sert. Les appareils associés du même réseau trouvent le nouveau port tout seuls.</string>
+</resources>

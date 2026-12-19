@@ -1,5 +1,6 @@
 package dev.echosync.android
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -32,6 +33,9 @@ class KeepAwake(context: Context, tag: String) {
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "echosync:$tag").apply {
             setReferenceCounted(false)
+            // No time limit: a stream lasts as long as the user wants, and
+            // [release] ends it.
+            @SuppressLint("WakelockTimeout")
             acquire()
         }
     }

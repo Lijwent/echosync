@@ -37,6 +37,11 @@ android {
         }
     }
 
+    bundle {
+        // The language can be changed in the app: ship them all.
+        language { enableSplit = false }
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -105,6 +110,7 @@ val generateBindings = tasks.register<Exec>("generateBindings") {
         "--language", "kotlin", "--no-format", "--out-dir", out.absolutePath,
     )
     inputs.file(jniLibs.resolve("arm64-v8a/libechosync_ffi.so"))
+    inputs.file(workspace.resolve("crates/echosync-ffi/uniffi.toml"))
     outputs.dir(out)
 }
 

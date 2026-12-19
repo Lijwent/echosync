@@ -34,13 +34,25 @@ pub enum SenderEvent {
         fingerprint: String,
     },
     /// The receiver's volume, in percent: after connecting, and whenever it
+    /// changes.
     Volume { percent: u8 },
     /// The receiver went away; reconnecting.
     ConnectionLost { reason: String },
     /// Once per second while streaming.
     Status { status: SenderStatus },
-    /// The sender ended; `error` says why if it failed.
-    Stopped { error: Option<String> },
+    /// The sender ended; `problem` says why if it failed.
+    Stopped { problem: Option<SendProblem> },
+}
+
+/// Why sending failed. The app has its own words for each, per language.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SendProblem {
+    /// The receiver does not know this phone (any more).
+    NotPaired,
+    /// Not found, or it does not answer.
+    NotReceiving,
+    /// Anything else, in English.
+    Other { reason: String },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -90,12 +102,14 @@ impl Sender {
                 };
                 let result = run(&config, opts, &c, l.clone());
                 l.on_event(SenderEvent::Stopped {
-                    error: result.err().map(|e| describe(e, &config.target)),
+                    problem: result.err().map(describe),
                 });
             });
         if let Err(e) = spawned {
             listener.on_event(SenderEvent::Stopped {
-                error: Some(format!("cannot start a thread: {e}")),
+                problem: Some(SendProblem::Other {
+                    reason: format!("cannot start a thread: {e}"),
+                }),
             });
         }
         Arc::new(Self {
@@ -148,8 +162,8 @@ fn run(
     Ok(())
 }
 
-/// An error in words for the phone's screen.
-fn describe(e: echosync_sender::Error, target: &str) -> String {
+/// Which of the problems the app has words for.
+fn describe(e: echosync_sender::Error) -> SendProblem {
     let unpaired = matches!(
         e.downcast_ref::<SendError>(),
         Some(SendError::PinRequired(_))
@@ -158,14 +172,16 @@ fn describe(e: echosync_sender::Error, target: &str) -> String {
         Some(NetError::PinRequired { .. } | NetError::Rejected(RejectReason::NotPaired))
     );
     if unpaired {
-        format!("{target} is not paired with this phone any more: pair again")
+        SendProblem::NotPaired
     } else if matches!(
         e.downcast_ref::<SendError>(),
         Some(SendError::NotFound(_) | SendError::NoAnswer { .. })
     ) {
-        format!("{target} does not answer. Turn on \"Receive on this PC\" there.")
+        SendProblem::NotReceiving
     } else {
-        e.to_string()
+        SendProblem::Other {
+            reason: e.to_string(),
+        }
     }
 }
 
@@ -249,14 +265,14 @@ mod tests {
 
         // Not paired: says so instead of waiting for a PIN.
         let (_s, rx) = start(dir.path(), addr.to_string());
-        let error = loop {
-            if let SenderEvent::Stopped { error } =
+        let problem = loop {
+            if let SenderEvent::Stopped { problem } =
                 rx.recv_timeout(Duration::from_secs(10)).unwrap()
             {
-                break error.expect("an error");
+                break problem.expect("a problem");
             }
         };
-        assert!(error.contains("pair again"), "{error}");
+        assert_eq!(problem, SendProblem::NotPaired);
 
         let mut trust = TrustStore::load(&dir.path().join(TRUST_FILE)).unwrap();
         let pin = listener.open_pairing();
@@ -297,9 +313,10 @@ mod tests {
         }
         s.stop();
         loop {
-            if let SenderEvent::Stopped { error } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            if let SenderEvent::Stopped { problem } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
             {
-                assert_eq!(error, None);
+                assert_eq!(problem, None);
                 break;
             }
         }

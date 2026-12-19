@@ -1,6 +1,122 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Same words as the desktop app (apps/desktop/ui/lang/en.json). -->
 <resources>
-    <string name="app_name">EchoSync</string>
-    <string name="channel_name">Receiving audio</string>
+    <string name="app_name" translatable="false">EchoSync</string>
+
+    <string name="channel_receiving">Receiving audio</string>
     <string name="channel_sending">Sending audio</string>
+
+    <string name="receive_title">Receive on this phone</string>
+    <string name="receive_start">Start receiving</string>
+    <string name="receive_stop">Stop receiving</string>
+    <string name="receive_off">Off</string>
+    <string name="receive_waiting">Waiting for a sender.</string>
+    <string name="receive_playing_from">Playing from %1$s.</string>
+    <string name="receive_listening">Listening on %1$s.</string>
+    <string name="receive_not_discoverable">Not discoverable on the network: senders need this address.</string>
+    <string name="receive_stream">%1$s, %2$d ms frames</string>
+    <string name="receive_stream_rate">%1$s, %2$d ms frames, %3$d kbps</string>
+
+    <string name="player_previous">Previous</string>
+    <string name="player_play">Play</string>
+    <string name="player_pause">Pause</string>
+    <string name="player_next">Next</string>
+
+    <string name="send_title">Send this phone\'s audio</string>
+    <string name="send_connecting">Connecting to %1$s…</string>
+    <string name="send_reconnecting">Connection lost, reconnecting to %1$s…</string>
+    <string name="send_sending_to">Sending to %1$s.</string>
+    <string name="send_status">%1$.0f kbps, round trip %2$.1f ms</string>
+    <string name="send_status_dropouts">%1$.0f kbps, round trip %2$.1f ms, dropouts: %3$d</string>
+    <string name="send_volume">Volume there</string>
+    <string name="send_stop">Stop sending</string>
+    <string name="send_needs_mic">Android files capturing this phone\'s sound under the microphone permission: sending needs it.</string>
+    <string name="send_cannot_capture">Cannot capture this phone\'s sound: %1$s</string>
+    <string name="send_not_receiving">%1$s does not answer. Start receiving there, then try again.</string>
+    <string name="send_not_paired">%1$s is not paired with this phone any more: pair again.</string>
+    <string name="send_failed">Sending stopped: %1$s</string>
+
+    <string name="devices_title">Paired devices</string>
+    <string name="devices_none">None yet. Choose \"Pair a device\" here and on the computer, and scan the code it shows. Paired once, sound can go either way.</string>
+    <string name="devices_send">Send</string>
+    <string name="devices_send_hint">Send this phone\'s audio to %1$s</string>
+    <string name="devices_forget">Forget</string>
+    <string name="devices_forget_sure">Forget?</string>
+    <string name="devices_forget_hint">Forget %1$s</string>
+    <string name="devices_forget_sure_hint">Really forget %1$s?</string>
+
+    <string name="pair_title">Pair a device</string>
+    <string name="pair_use_pin">Use a PIN instead</string>
+    <string name="pair_pin_title">Pair with a PIN</string>
+    <string name="pair_pin_how">On the PC, choose \"Pair a device\", then \"With another computer\", and type this PIN:</string>
+    <string name="pair_pin_cli">or: %1$s</string>
+    <string name="pair_accept">Pair</string>
+    <string name="pair_cancel">Cancel</string>
+    <string name="pair_confirm_title">Pair with %1$s?</string>
+    <string name="pair_confirm_unknown">this device</string>
+    <string name="pair_confirm">Device ID %1$s. Only continue if you just scanned the code on your own PC.</string>
+    <string name="pair_scan">Choose \"Pair a device\" in EchoSync on the PC, and point the camera at its code</string>
+    <string name="pair_needs_camera">Scanning needs the camera permission.</string>
+    <string name="pair_no_camera">Camera unavailable: %1$s</string>
+    <string name="pair_not_a_code">That is not an EchoSync pairing code.</string>
+    <string name="pair_pairing">Pairing with %1$s…</string>
+    <string name="pair_paired">Paired with %1$s.</string>
+    <string name="pair_confirm_there">Confirm on %1$s to finish pairing.</string>
+    <string name="pair_waiting">Waiting for %1$s to find this phone.</string>
+    <string name="pair_new_pin">Too many wrong PINs: new PIN.</string>
+    <string name="pair_unknown_sender">A device that is not paired wants to send here (%1$s). Pair it first.</string>
+
+    <string name="log_refused">Refused %1$s: %2$s</string>
+    <string name="log_stopped_sending">%1$s stopped sending.</string>
+    <string name="log_lost">Lost %1$s: %2$s</string>
+    <string name="log_mdns">Not discoverable on the network: %1$s</string>
+    <string name="log_stopped">Receiving stopped: %1$s</string>
+
+    <string name="stat_title">Stream</string>
+    <string name="stat_buffer">Buffer</string>
+    <string name="stat_buffer_value">%1$d / %2$d ms (%3$s)</string>
+    <string name="stat_jitter">Jitter</string>
+    <string name="stat_jitter_value">%1$.1f ms, peak %2$.0f ms</string>
+    <string name="stat_drift">Clock drift</string>
+    <string name="stat_drift_value">%1$+.0f ppm</string>
+    <string name="stat_round_trip">Round trip</string>
+    <string name="stat_round_trip_value">%1$.1f ms</string>
+    <string name="stat_bitrate">Bitrate</string>
+    <string name="stat_bitrate_value">%1$.0f kbps</string>
+    <string name="stat_dropouts">Dropouts</string>
+    <string name="stat_concealed">Concealed</string>
+    <string name="stat_concealed_value">%1$d lost, %2$d stretched, %3$d trimmed</string>
+    <string name="stat_device">Device underruns</string>
+    <string name="stat_device_value">%1$d ms</string>
+    <string name="mode_media">Media</string>
+    <string name="mode_live">Live</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_theme">Appearance</string>
+    <string name="settings_system">Same as the system</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_auto_start">Start when the app opens</string>
+    <string name="settings_auto_start_send">Receives, or sends to the same device, whichever you did last. Android asks before each sending.</string>
+    <string name="settings_auto_start_receive">Starts receiving.</string>
+    <string name="settings_port">Port to receive on (UDP)</string>
+    <string name="settings_port_change">Change</string>
+    <string name="settings_port_range">Choose a port from %1$d to %2$d.</string>
+
+    <string name="help_title">Help</string>
+    <string name="help_show">Show</string>
+    <string name="help_hide">Hide</string>
+    <string name="help_no_answer">The other device is not receiving, or does not answer</string>
+    <string name="help_no_answer_1">1. Open EchoSync on the other device and start receiving there: \"Receive on this PC\" on a computer, \"Start receiving\" on a phone.</string>
+    <string name="help_no_answer_2">2. Connect both devices to the same network. A guest Wi-Fi often keeps devices apart, and a VPN can hide them from each other.</string>
+    <string name="help_no_answer_3">3. If it still does not answer, its firewall may block EchoSync. On Windows, its EchoSync window says so and offers to allow it.</string>
+    <string name="help_pair_again">The other device asks to be paired again</string>
+    <string name="help_pair_again_1">One of the two has removed the other. Choose \"Pair a device\" on both and scan the code.</string>
+    <string name="help_late">A video\'s sound comes late</string>
+    <string name="help_late_1">Choose the mode \"Live\" on the computer for the shortest delay. Its Help says how to set the delay in a video player.</string>
+    <string name="help_silent">Nothing is heard from an app on this phone</string>
+    <string name="help_silent_1">Some apps do not let others capture their sound, and calls are never captured.</string>
+    <string name="help_port">Changing the port</string>
+    <string name="help_port_1">Only needed when another program uses it. Paired devices on the same network find the new port by themselves.</string>
 </resources>

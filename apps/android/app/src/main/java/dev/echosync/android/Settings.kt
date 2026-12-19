@@ -22,6 +22,16 @@ class Settings(context: Context) {
         get() = prefs.getInt("port", BuildConfig.RECEIVER_PORT)
         set(port) = prefs.edit { putInt("port", port) }
 
+    /** "light", "dark", or "" to follow the system. */
+    var theme: String
+        get() = prefs.getString("theme", null).orEmpty()
+        set(name) = prefs.edit { putString("theme", name) }
+
+    /** Before Android 13 only: see [Language]. */
+    var language: String
+        get() = prefs.getString("language", null).orEmpty()
+        set(code) = prefs.edit { putString("language", code) }
+
     companion object {
         /** Below are the system's own ports. */
         val PORTS = 1024..65535
