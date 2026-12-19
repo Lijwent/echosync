@@ -386,6 +386,7 @@ fn receive(args: &[String]) -> Result<()> {
         min: Duration::from_millis(opt(args, "--min-buffer-ms", 20)?),
         max: Duration::from_millis(opt(args, "--max-buffer-ms", 200)?),
         queue: Duration::from_millis(queue_ms),
+        ..BufferLimits::DESKTOP
     };
     let media_min = opt(args, "--media-min-buffer-ms", live.min.as_millis() as u64)?;
     let media = BufferLimits {
@@ -397,6 +398,7 @@ fn receive(args: &[String]) -> Result<()> {
             (live.max.as_millis() as u64).max(media_min),
         )?),
         queue: Duration::from_millis(opt(args, "--media-queue-ms", queue_ms)?),
+        ..BufferLimits::DESKTOP_MEDIA
     };
     // 0 = until Ctrl-C.
     let seconds: f32 = opt(args, "--seconds", 0.0)?;

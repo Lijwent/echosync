@@ -64,7 +64,7 @@ impl Default for ReceiverOptions {
             allow_any_address: false,
             pair: PairAtStart::IfUnpaired,
             fixed_buffer: None,
-            media: BufferLimits::DESKTOP,
+            media: BufferLimits::DESKTOP_MEDIA,
             live: BufferLimits::DESKTOP,
             drift: true,
             duration: None,
@@ -102,15 +102,29 @@ pub struct BufferLimits {
     /// Audio kept queued in front of the device: absorbs scheduling hiccups
     /// of the receive loop. Adds directly to latency.
     pub queue: Duration,
+    /// How long the target stays raised after late packets.
+    pub hold: Duration,
 }
 
 impl BufferLimits {
-    /// A computer on a LAN: no reason to buffer more for media.
+    /// A computer on a LAN, live.
     pub const DESKTOP: BufferLimits = BufferLimits {
         min: Duration::from_millis(20),
         max: Duration::from_millis(200),
         queue: Duration::from_millis(20),
+        hold: JitterEstimator::DEFAULT_DELAY_HOLD,
     };
+
+    /// The same for media: no reason to buffer more from the start, but what
+    /// came late once stays covered for longer.
+    pub const DESKTOP_MEDIA: BufferLimits = BufferLimits {
+        hold: Self::MEDIA_HOLD,
+        ..Self::DESKTOP
+    };
+
+    /// On a busy Wi‑Fi network the long holes come minutes apart. Media can
+    /// wait, so one is enough to stay ready for the next.
+    pub const MEDIA_HOLD: Duration = Duration::from_secs(600);
 
     fn clamp(&self, target: Duration) -> Duration {
         target.clamp(self.min, self.max)
@@ -413,7 +427,7 @@ pub fn run(
         }
         while let Some(event) = listener.try_event() {
             match event {
-                ListenerEvent::Connected(s) => waiting.push(s),
+                ListenerEvent::Connected(s) => waiting.push(*s),
                 ListenerEvent::Paired { name, fingerprint } => {
                     on_event(Event::Paired { name, fingerprint })
                 }
@@ -548,6 +562,7 @@ pub fn run(
 
         // Adaptive target: follow measured jitter, ignoring small changes.
         if opts.fixed_buffer.is_none() {
+            stream.estimator.set_delay_hold(limits.hold);
             let t = stream.estimator.target(
                 frame_duration(&cfg, stream.frame_len),
                 limits.min,

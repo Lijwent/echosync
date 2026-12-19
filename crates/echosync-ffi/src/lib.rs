@@ -321,11 +321,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 /// app, and Android offers no way to stop it). The buffer covers that from
 /// the start, not only after the first hole was measured and played as a
 /// glitch. With the screen off, the receive loop also sometimes misses its
-/// turn for up to ~70 ms: the device queue covers that.
+/// turn for up to ~70 ms: the device queue covers that. A busy evening
+/// network had rare holes of 475–547 ms: the first is a glitch, and the
+/// buffer then has room for the next ones.
 const PHONE_MEDIA: BufferLimits = BufferLimits {
     min: Duration::from_millis(350),
-    max: Duration::from_millis(500),
+    max: Duration::from_millis(700),
     queue: Duration::from_millis(100),
+    hold: BufferLimits::MEDIA_HOLD,
 };
 /// Live (games, calls): as little as a phone with its screen on needs
 /// (gaps up to ~70 ms). A doze is then a short dropout, not lasting lag:
@@ -334,6 +337,7 @@ const PHONE_LIVE: BufferLimits = BufferLimits {
     min: Duration::from_millis(40),
     max: Duration::from_millis(150),
     queue: Duration::from_millis(40),
+    ..BufferLimits::DESKTOP
 };
 
 fn run(

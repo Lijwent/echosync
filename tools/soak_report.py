@@ -15,7 +15,7 @@ from pathlib import Path
 LINE = re.compile(
     r"sent=(?P<sent>\d+) rate=(?P<rate>\d+)kbps(?: send-gap=(?P<send_gap>\d+)ms)? rtt=(?P<rtt>[\d.]+)ms"
     r" \| link: cwnd=(?P<cwnd>\d+)KB lost=(?P<lost>\d+) congestion=(?P<congestion>\d+)"
-    r" unsent=(?P<unsent>\d+)"
+    r" unsent=(?P<unsent>\d+)(?: \| capture: [^|]*)?"
     r" \| receiver: concealed=(?P<concealed>\d+) underrun=(?P<underrun>\d+)"
     r" dev-underrun=(?P<dev_underrun>\d+)ms jitter=(?P<jitter>[\d.]+)ms"
     r" buffer=(?P<level>\d+)/(?P<target>\d+)ms drift=(?P<drift>[-+]\d+)ppm"
@@ -24,17 +24,35 @@ LINE = re.compile(
 )
 # Settling time excluded from the "steady state" figures.
 SETTLE_S = 60
-# Drift correction at its limit for longer than this, in one stretch, means
-# it cannot keep up (a clock difference beyond 2000 ppm, or a level it never
-# reaches). Shorter stretches are it doing its job: catching up after the
-# buffer moved (a phone's screen waking, a burst after a hole) at the fastest
-# inaudible rate, 2 ms per second.
+# Drift correction at its limit is it doing its job while the level gets
+# closer to the target: catching up after the buffer moved (a phone's screen
+# waking, a burst after a hole) at the fastest inaudible rate, 2 ms per
+# second, so 200 ms take 100 s. It is stuck when the level got less than
+# STUCK_MS closer in STUCK_S seconds: a clock difference beyond 2000 ppm, or
+# a level it never reaches.
 STUCK_S = 60
+STUCK_MS = 30
 
 
 def pct(values, p):
     s = sorted(values)
     return s[min(len(s) - 1, int(p / 100 * len(s)))] if s else 0
+
+
+def stuck_seconds(rows, start, end) -> int:
+    """Longest time within rows[start..end] (drift at its limit) in which the
+    level did not get closer to the target. Averages over 5 s: the level of
+    one second moves by a frame or two."""
+    def error(i):
+        near = rows[max(start, i - 2):min(end, i + 2) + 1]
+        return abs(statistics.mean(r["level"] - r["target"] for r in near))
+
+    worst = run = 0
+    for i in range(start, end + 1 - STUCK_S):
+        run = run + 1 if error(i) - error(i + STUCK_S) < STUCK_MS else 0
+        if run:
+            worst = max(worst, run + STUCK_S)
+    return worst
 
 
 def main(out: Path) -> None:
@@ -101,7 +119,10 @@ def main(out: Path) -> None:
         else:
             cause = "no visible cause"
         episodes.append({"start": i, "end": i, "cause": cause, "sign": r["drift"]})
+    for e in episodes:
+        e["stuck"] = stuck_seconds(rows, e["start"], e["end"])
     longest = max((e["end"] - e["start"] + 1 for e in episodes), default=0)
+    stuck = max((e["stuck"] for e in episodes), default=0)
     last5 = [r["drift"] for r in rows[-300:]]
     reconnects = sum(1 for _, e in events if e.startswith("reconnecting"))
     info = (out / "info.txt").read_text() if (out / "info.txt").exists() else ""
@@ -121,16 +142,17 @@ def main(out: Path) -> None:
       f"max {max(level):.0f}; target median {statistics.median(target):.0f} ms, "
       f"max {max(target):.0f}")
     p(f"- RTT: median {statistics.median(rtt):.1f} ms, p99 {pct(rtt, 99):.1f}, max {max(rtt):.1f}")
-    verdict = totals["underrun"] == 0 and longest <= STUCK_S
-    p(f"- Drift at its limit: {len(episodes)} stretch(es), the longest {longest} s "
-      f"(stuck means over {STUCK_S} s)")
+    verdict = totals["underrun"] == 0 and stuck == 0
+    p(f"- Drift at its limit: {len(episodes)} stretch(es), the longest {longest} s; "
+      f"stuck (level not getting closer to the target) for {stuck} s")
     p(f"- M2 criterion (no underruns, drift never stuck at its limit): "
       f"**{'PASS' if verdict else 'FAIL'}**\n")
     if episodes:
         p("Drift at its ±2000 ppm limit:\n")
         for e in episodes[:20]:
             p(f"- t={rows[e['start']]['t']:.0f}: {e['end'] - e['start'] + 1} s at "
-              f"{e['sign']:+.0f} ppm, after {e['cause']}")
+              f"{e['sign']:+.0f} ppm, after {e['cause']}"
+              + (f"; **stuck for {e['stuck']} s**" if e["stuck"] else ""))
         p("")
 
     p("| Minutes | Underruns | Concealed | Dev. underrun ms | Drift ppm (min..max) "

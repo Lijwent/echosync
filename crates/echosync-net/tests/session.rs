@@ -303,6 +303,46 @@ fn two_wrong_pins_spend_an_invite() {
     }
 }
 
+/// More audio at once than the congestion window and quinn's queue take (a
+/// link held up, then released): with patience it all arrives, in order.
+#[test]
+fn held_up_audio_waits_as_long_as_it_is_worth_it() {
+    let received = |patience: Duration| -> Vec<u8> {
+        let (_rid, l) = receiver(TrustStore::in_memory());
+        let pin = l.open_pairing();
+        let sid = Identity::generate().unwrap();
+        let mut trust = TrustStore::in_memory();
+        let mut o = opts(Some(&pin));
+        o.send_buffer = 3000;
+        let s = connect(&sid, &mut trust, l.local_addr(), &o).unwrap();
+        let r = wait_for(|| match l.try_event() {
+            Some(ListenerEvent::Connected(r)) => Some(r),
+            _ => None,
+        });
+        s.set_patience(patience);
+        for k in 0..100u8 {
+            s.send_audio(&[k; 1000]).unwrap();
+        }
+        // The stream goes on, a frame at a time.
+        for k in 100..200u8 {
+            std::thread::sleep(Duration::from_millis(5));
+            s.send_audio(&[k; 100]).unwrap();
+        }
+        let mut got = Vec::new();
+        wait_for(|| {
+            got.extend(r.try_recv_audio().map(|p| p[0]));
+            (got.last() == Some(&199)).then_some(())
+        });
+        got
+    };
+    assert_eq!(
+        received(Duration::from_secs(5)),
+        (0..200).collect::<Vec<u8>>()
+    );
+    let got = received(Duration::ZERO);
+    assert!(got.len() < 190, "nothing was held up: {}", got.len());
+}
+
 /// The code was scanned but its sender could not finish; the user then opens
 /// pairing by PIN for the same sender: the new PIN counts.
 #[test]

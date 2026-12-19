@@ -699,6 +699,9 @@ pub fn run(
                     _ => continue,
                 };
                 report = Some(r);
+                // Older audio would miss its turn there. Twice the target,
+                // so that the receiver sees how late it got and grows it.
+                session.set_patience(Duration::from_millis(2 * u64::from(r.buffer_target_ms)));
                 let measured = latency::end_to_end(
                     codec_kind,
                     Duration::from_millis(cfg.frame_ms as u64),

@@ -800,7 +800,7 @@ mod tests {
         let s = loop {
             assert!(Instant::now() < deadline, "no session");
             match listener.try_event() {
-                Some(ListenerEvent::Connected(s)) => break s,
+                Some(ListenerEvent::Connected(s)) => break *s,
                 _ => std::thread::sleep(Duration::from_millis(5)),
             }
         };

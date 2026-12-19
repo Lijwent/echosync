@@ -24,12 +24,14 @@ pub struct JitterEstimator {
     /// the delay of a packet that was not held up anywhere.
     baseline: Option<f64>,
     /// Peak of how late packets arrived relative to `baseline`: held for
-    /// [`Self::DELAY_HOLD_S`], then decaying with [`Self::DELAY_DECAY_S`].
+    /// `delay_hold`, then decaying with [`Self::DELAY_DECAY_S`].
     /// Unlike the smoothed jitter, it catches rare spikes, which are what
     /// make packets miss their playout time.
     delay_peak: f64,
     /// Media time since `delay_peak` was last raised, in seconds.
     delay_peak_age: f64,
+    /// See [`Self::set_delay_hold`], in seconds.
+    delay_hold: f64,
 }
 
 impl JitterEstimator {
@@ -42,14 +44,20 @@ impl JitterEstimator {
             baseline: None,
             delay_peak: 0.0,
             delay_peak_age: 0.0,
+            delay_hold: Self::DEFAULT_DELAY_HOLD.as_secs_f64(),
         }
     }
 
     /// After a spike the buffer keeps covering it for a minute, then shrinks
     /// back over the next few: spikes that recur every minute or so stay
     /// covered, and a one-off costs latency only for a while.
-    const DELAY_HOLD_S: f64 = 60.0;
+    pub const DEFAULT_DELAY_HOLD: Duration = Duration::from_secs(60);
     const DELAY_DECAY_S: f64 = 60.0;
+
+    /// How long a spike stays covered. Longer where latency matters less.
+    pub fn set_delay_hold(&mut self, hold: Duration) {
+        self.delay_hold = hold.as_secs_f64();
+    }
     /// How fast the baseline may rise, to follow a sender clock slower than
     /// ours (1000 ppm, above any real clock skew).
     const BASELINE_CREEP: f64 = 1e-3;
@@ -88,7 +96,7 @@ impl JitterEstimator {
         self.baseline = Some(baseline);
         let late = transit - baseline;
         self.delay_peak_age += advance;
-        if self.delay_peak_age > Self::DELAY_HOLD_S {
+        if self.delay_peak_age > self.delay_hold {
             self.delay_peak *= (-advance / Self::DELAY_DECAY_S).exp();
         }
         // A spike of about the same size as the peak restarts the hold: it
@@ -453,6 +461,31 @@ mod tests {
         // ...and back down after ten.
         let later = target_at(&mut est, 7000, 61_000);
         assert!(later <= Duration::from_millis(22), "{later:?}");
+    }
+
+    /// A 500 ms hole, then another one five minutes later: the second is
+    /// still covered with a 10-minute hold, not with the default one.
+    #[test]
+    fn a_longer_hold_covers_rarer_spikes() {
+        let target_after = |hold: Duration| {
+            let mut est = JitterEstimator::new(48_000);
+            est.set_delay_hold(hold);
+            for k in 0..31_000u64 {
+                let late = if k == 1000 { 0.5 } else { 0.0 };
+                let t = k as f64 * 0.010 + late;
+                est.on_packet(Duration::from_secs_f64(t), k * 480);
+            }
+            est.target(
+                Duration::from_millis(10),
+                Duration::from_millis(350),
+                Duration::from_millis(700),
+            )
+        };
+        assert!(target_after(Duration::from_secs(600)) >= Duration::from_millis(500));
+        assert_eq!(
+            target_after(JitterEstimator::DEFAULT_DELAY_HOLD),
+            Duration::from_millis(350)
+        );
     }
 
     #[test]

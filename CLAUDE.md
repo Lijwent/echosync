@@ -83,9 +83,8 @@ too; add new ones the same way.
 
 ## Where things stand (2026-12-19)
 
-- M0–M3 done. M4 (Android receiver) works, with the screen off too.
-  Optimisation of long Wi‑Fi holes is paused until M5 is done; open items
-  are listed under M4 in the roadmap.
+- M0–M3 done. M4 (Android receiver) works, with the screen off too, and
+  covers long Wi‑Fi holes from the second one on.
 - M5 (desktop app), on branch `m5-desktop`: steps 1–6 are built, plus remote
   control (media keys, titles, volume) and one interface for both apps
   (languages, light and dark). What is left is the exit test (step 7), which

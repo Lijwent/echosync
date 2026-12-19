@@ -146,11 +146,13 @@ const LIVE: BufferLimits = BufferLimits {
     min: Duration::from_millis(20),
     max: Duration::from_millis(200),
     queue: Duration::from_millis(20),
+    ..BufferLimits::DESKTOP
 };
 const MEDIA: BufferLimits = BufferLimits {
     min: Duration::from_millis(300),
     max: Duration::from_millis(400),
     queue: Duration::from_millis(40),
+    ..BufferLimits::DESKTOP_MEDIA
 };
 
 #[test]

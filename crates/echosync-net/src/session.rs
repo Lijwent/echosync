@@ -5,6 +5,7 @@ use crate::pairing::{random_pin, PakeStart, Side};
 use crate::{is_local_address, tls, Fingerprint, Identity, NetError, TrustStore, TrustedPeer};
 use bytes::Bytes;
 use echosync_proto::{encode_control, Control, ControlDecoder, RejectReason, CONTROL_VERSION};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -104,9 +105,18 @@ pub struct Session {
     control_rx: std_mpsc::Receiver<Control>,
     audio_rx: std_mpsc::Receiver<Bytes>,
     datagrams_queued: AtomicU64,
+    waiting: Mutex<Waiting>,
     /// Longest gap between two received datagrams, in µs, since last taken.
     datagram_gap_us: Arc<AtomicU64>,
     flags: Arc<Flags>,
+}
+
+/// Audio packets quinn has no room for yet, oldest first, with when each was
+/// due. See [`Session::set_patience`].
+#[derive(Default)]
+struct Waiting {
+    packets: VecDeque<(std::time::Instant, Bytes)>,
+    patience: Duration,
 }
 
 #[derive(Default)]
@@ -191,6 +201,7 @@ impl Session {
             control_rx,
             audio_rx,
             datagrams_queued: AtomicU64::new(0),
+            waiting: Mutex::default(),
             datagram_gap_us,
             flags,
         }
@@ -237,18 +248,49 @@ impl Session {
         &self.peer
     }
 
+    /// How old audio may get while the link is held up and still be worth
+    /// sending: what the receiver buffers decides. Without it, only the
+    /// 50 ms of [`audio_send_buffer`] wait. A dozing phone acknowledges
+    /// nothing for 200 to 600 ms, and the congestion window is full long
+    /// before that.
+    pub fn set_patience(&self, patience: Duration) {
+        self.waiting.lock().unwrap().patience = patience;
+    }
+
     /// Sends one audio packet as an unreliable datagram. Never blocks: when
-    /// the link is congested, quinn drops the oldest queued datagrams.
+    /// the link is congested, packets wait (see [`Self::set_patience`]), and
+    /// the oldest are dropped. Those waiting go out with the next call, so
+    /// call it once per frame.
     pub fn send_audio(&self, packet: &[u8]) -> Result<(), DatagramError> {
-        use quinn::SendDatagramError as E;
-        match self.conn.send_datagram(Bytes::copy_from_slice(packet)) {
-            Ok(()) => {
-                self.datagrams_queued.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        self.datagrams_queued.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::Instant::now();
+        let mut w = self.waiting.lock().unwrap();
+        let patience = w.patience;
+        w.packets.push_back((now, Bytes::copy_from_slice(packet)));
+        while let Some((due, p)) = w.packets.front() {
+            let room = self.conn.datagram_send_buffer_space() >= p.len() + DATAGRAM_ACCOUNTING;
+            // Too old to wait any longer: into quinn's queue, which drops
+            // its oldest for it.
+            if !room && now - *due < patience {
+                break;
             }
-            Err(E::TooLarge) => Err(DatagramError::TooLarge(
-                self.conn.max_datagram_size().unwrap_or(0),
-            )),
+            let (_, p) = w.packets.pop_front().expect("a first packet");
+            self.send_now(p)?;
+        }
+        Ok(())
+    }
+
+    fn send_now(&self, packet: Bytes) -> Result<(), DatagramError> {
+        use quinn::SendDatagramError as E;
+        match self.conn.send_datagram(packet) {
+            Ok(()) => Ok(()),
+            Err(E::TooLarge) => {
+                // Was never queued.
+                self.datagrams_queued.fetch_sub(1, Ordering::Relaxed);
+                Err(DatagramError::TooLarge(
+                    self.conn.max_datagram_size().unwrap_or(0),
+                ))
+            }
             Err(_) => Err(DatagramError::Closed),
         }
     }
@@ -532,7 +574,7 @@ pub struct ListenOptions {
 /// Something that happened on a [`Listener`].
 pub enum ListenerEvent {
     /// A sender connected and was authenticated.
-    Connected(Session),
+    Connected(Box<Session>),
     /// A new sender was paired (a `Connected` event follows).
     Paired {
         name: String,
@@ -765,7 +807,7 @@ pub fn listen(
                 let event = match result {
                     Ok(s) => {
                         s.close_when_unpaired(sh);
-                        ListenerEvent::Connected(s)
+                        ListenerEvent::Connected(Box::new(s))
                     }
                     // Not a refusal to report: the sender pairs next.
                     Err(NetError::Rejected(RejectReason::InviteReady)) => return,
