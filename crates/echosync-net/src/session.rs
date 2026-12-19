@@ -617,13 +617,16 @@ impl Listener {
     }
 
     /// Starts accepting new senders with a fresh PIN, which it returns. The
-    /// window closes after one successful pairing.
+    /// window closes after one successful pairing. A code scanned before no
+    /// longer counts: its sender may now be given this PIN instead.
     pub fn open_pairing(&self) -> String {
         let pin = random_pin();
-        self.shared.lock().unwrap().pairing = Some(PairingWindow {
+        let mut s = self.shared.lock().unwrap();
+        s.pairing = Some(PairingWindow {
             pin: pin.clone(),
             failures: 0,
         });
+        s.invite = None;
         pin
     }
 

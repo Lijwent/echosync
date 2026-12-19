@@ -303,6 +303,24 @@ fn two_wrong_pins_spend_an_invite() {
     }
 }
 
+/// The code was scanned but its sender could not finish; the user then opens
+/// pairing by PIN for the same sender: the new PIN counts.
+#[test]
+fn a_pin_replaces_an_invite_scanned_before() {
+    let (_rid, l) = receiver(TrustStore::in_memory());
+    let sid = Identity::generate().unwrap();
+    let mut trust = TrustStore::in_memory();
+    l.accept_invite(&Invite {
+        fingerprint: sid.fingerprint,
+        pin: "not a PIN".into(),
+        name: String::new(),
+        addrs: vec![],
+    });
+    let pin = l.open_pairing();
+    let s = connect(&sid, &mut trust, l.local_addr(), &opts(Some(&pin))).unwrap();
+    assert!(s.peer().newly_paired);
+}
+
 #[test]
 fn wrong_pin_and_closed_window_are_refused() {
     let (_rid, l) = receiver(TrustStore::in_memory());
