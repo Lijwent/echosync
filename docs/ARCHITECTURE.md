@@ -626,7 +626,12 @@ receiver can still play it (§7, transport).
   hole. RTT median 5 ms, 192 seconds with a gap of 100 ms or more. Drift was
   at its limit for 44 s once, while the target fell from 440 to 350 ms,
   which is it catching up, not stuck. By the M2 criterion (no underruns at
-  all) the hour still fails, by that one event.
+  all) that hour fails, by that one event.
+- *The same hour with the waiting queue* (2026-12-19, 04:48): passes. No
+  underrun, nothing concealed, no device underrun, no reconnection. RTT
+  median 5 ms, 33 ms at most; the target stayed at 350 ms and drift never
+  reached its limit. The network was quiet, so this hour says little about
+  long holes; the ones made on purpose do.
 
 **M5 plan (desktop app).** Windows builds are native (MSVC) on the Windows
 VM, not cross-compiled from WSL: WebView2, the NSIS installer and the audio
