@@ -1,0 +1,13 @@
+[package]
+name = "echosync-media"
+description = "The media players running on this machine: what plays, and play/pause/next/previous"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Foundation", "Foundation_Collections", "Media", "Media_Control", "Storage_Streams"] }

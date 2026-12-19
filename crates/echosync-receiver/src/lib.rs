@@ -188,6 +188,10 @@ pub struct Status {
     /// Drift correction (positive: playing fast); 0 when disabled.
     pub drift_ppm: f64,
     pub rtt_ms: f64,
+    /// From a packet's arrival to its audio being heard.
+    pub playout_ms: u64,
+    /// The output device's part of it.
+    pub device_ms: u64,
     pub mode: PlaybackMode,
 }
 
@@ -732,6 +736,13 @@ pub fn run(
                 let o = out.stats();
                 let drift_ppm = if opts.drift { stream.drift.ppm() } else { 0.0 };
                 let level_ms = level.saturating_sub(queue_target).as_millis() as u64;
+                // The smoothed level: one reading swings by a frame.
+                let device = out.device_latency();
+                let playout = if stream.playing {
+                    stream.drift.level() + device
+                } else {
+                    Duration::ZERO
+                };
                 on_event(Event::Status(Status {
                     received: s.received,
                     kbps: rx_bytes as f64 * 8.0 / last_report.elapsed().as_secs_f64() / 1000.0,
@@ -755,6 +766,8 @@ pub fn run(
                     spike_ms: stream.estimator.delay_peak().as_secs_f64() * 1e3,
                     drift_ppm,
                     rtt_ms: sess.rtt().as_secs_f64() * 1e3,
+                    playout_ms: playout.as_millis() as u64,
+                    device_ms: device.as_millis() as u64,
                     mode,
                 }));
                 sess.send_control(Control::Report(ReceiverReport {
@@ -772,6 +785,8 @@ pub fn run(
                     max_gap_net_ms: ms_u16(sess.take_max_datagram_gap()),
                     max_gap_loop_ms: ms_u16(max_gap_loop),
                     max_loop_ms: ms_u16(max_loop),
+                    playout_ms: ms_u16(playout),
+                    device_ms: ms_u16(device),
                 }));
             }
             peak = 0.0;

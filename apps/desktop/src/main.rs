@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_mode;
 mod pairing;
 mod receiving;
 mod sending;
@@ -60,11 +61,14 @@ pub fn choose_receiver(app: &AppHandle, name: Option<String>) {
 }
 
 pub fn choose_mode(app: &AppHandle, mode: &str) {
-    let Ok(m) = mode.parse::<echosync_proto::PlaybackMode>() else {
+    let fixed = mode.parse::<echosync_proto::PlaybackMode>().ok();
+    if fixed.is_none() && mode != auto_mode::AUTO {
         return;
-    };
-    save_settings(app, |s| s.mode = m.as_str().to_string());
-    if let Some(s) = &app.state::<App>().lock().sender {
+    }
+    save_settings(app, |s| s.mode = mode.to_string());
+    // Automatic: `auto_mode::run` sets it within a second.
+    if let (Some(m), Some(s)) = (fixed, &mut app.state::<App>().lock().sender) {
+        s.mode = m;
         s.controls.set_mode(m);
     }
     sending::changed(app);
@@ -214,12 +218,19 @@ fn list_apps() -> Result<Vec<Value>, String> {
 }
 
 /// Sends the sound of this output (`None`: the default one), or only this
-/// app's.
+/// app's. `shared` (Linux): with no output given, record the default one
+/// instead of replacing it.
 #[tauri::command]
-fn set_capture(app: AppHandle, device: Option<String>, only_app: Option<String>) {
+fn set_capture(
+    app: AppHandle,
+    device: Option<String>,
+    only_app: Option<String>,
+    shared: Option<bool>,
+) {
     save_settings(&app, |s| {
         s.capture_device = device.filter(|i| !i.is_empty());
         s.capture_app = only_app.filter(|i| !i.is_empty());
+        s.capture_shared = shared.unwrap_or(false);
     });
     sending::restart(&app);
 }
@@ -301,6 +312,10 @@ fn main() {
             let handle = app.handle().clone();
             tray::create(&handle)?;
             let h = handle.clone();
+            let h2 = app.handle().clone();
+            std::thread::Builder::new()
+                .name("auto-mode".into())
+                .spawn(move || auto_mode::run(h2))?;
             std::thread::Builder::new()
                 .name("discovery".into())
                 .spawn(move || discover(h))?;

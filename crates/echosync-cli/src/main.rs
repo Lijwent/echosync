@@ -13,7 +13,7 @@
 //!                    [--output system|none|wav:FILE] [--device NAME] [--seconds N]
 //!                    [--invite echosync://pair?…]
 //!   echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME]
-//!                 [--source system|tone|file:WAV] [--device NAME] [--app APP]
+//!                 [--source system|tone|file:WAV] [--device NAME] [--app APP] [--own-output]
 //!                 [--codec opus|pcm|raw | --raw] [--frame-ms N]
 //!                 [--bitrate 192] [--expected-loss 0] [--min-bitrate 64] [--no-adapt]
 //!                 [--seconds N] [--freq 440] [--loss 0.0] [--qr] [--mode media|live]
@@ -22,10 +22,16 @@
 //!   echosync devices [--forget NAME|ID] [--full]
 //!   echosync outputs
 //!   echosync apps
-//!   echosync capture <out.wav> [--seconds 5] [--device NAME] [--app APP]
+//!   echosync players [--send play|next|previous]
+//!   echosync capture <out.wav> [--seconds 5] [--device NAME] [--app APP] [--own-output]
+//!                    [--latency-ms N]
 //!   echosync compare <ref.wav> <out.wav> [--max-glitches N]
 //!   echosync compare --tone 440 <out.wav> [--max-glitches N]
 //!   echosync testsignal <out.wav> [--seconds 10]
+//!
+//! `--own-output` (Linux): an "EchoSync" output becomes the default one, so
+//! nothing is heard here and players keep video in sync with the receiver.
+//! `capture --latency-ms` tells them a latency by hand, to test a player.
 //!
 //! `compare` checks what a receiver played (`--output wav:FILE`) against
 //! what was sent: latency, drift, glitches with timestamps, quality, and
@@ -54,6 +60,7 @@ fn main() -> ExitCode {
         Some("devices") => remote::devices(&args[1..]),
         Some("outputs") => outputs(),
         Some("apps") => apps(),
+        Some("players") => players(&args[1..]),
         Some("capture") => capture(&args[1..]),
         Some("compare") => compare::run(&args[1..]),
         Some("testsignal") => compare::testsignal(&args[1..]),
@@ -66,7 +73,7 @@ fn main() -> ExitCode {
                  [--output system|none|wav:FILE] [--device NAME] [--seconds N] \
                  [--invite LINK]\n  \
                  echosync send [NAME | HOST[:PORT] | echosync://LINK] [--pin PIN] [--name NAME] \
-                 [--source system|tone|file:WAV] [--device NAME] [--app APP] \
+                 [--source system|tone|file:WAV] [--device NAME] [--app APP] [--own-output] \
                  [--codec opus|pcm|raw | --raw] [--frame-ms N] [--bitrate KBPS] \
                  [--expected-loss PCT] [--min-bitrate KBPS] [--no-adapt] \
                  [--seconds N] [--freq HZ] [--loss P] [--qr] [--mode media|live]\n  \
@@ -75,7 +82,9 @@ fn main() -> ExitCode {
                  echosync devices [--forget NAME|ID] [--full]\n  \
                  echosync outputs\n  \
                  echosync apps\n  \
-                 echosync capture OUT.wav [--seconds N] [--device NAME] [--app APP]\n  \
+                 echosync players [--send play|next|previous]\n  \
+                 echosync capture OUT.wav [--seconds N] [--device NAME] [--app APP] \
+                 [--own-output] [--latency-ms N]\n  \
                  echosync compare REF.wav OUT.wav [--max-glitches N] [--verbose]\n  \
                  echosync compare --tone HZ OUT.wav [--max-glitches N]\n  \
                  echosync testsignal OUT.wav [--seconds N]"
@@ -122,6 +131,7 @@ fn capture_config(args: &[String]) -> Result<CaptureConfig> {
         channels: cfg.channels,
         device: (!device.is_empty()).then_some(device),
         app: (!app.is_empty()).then_some(app),
+        own_output: flag(args, "--own-output"),
         ..CaptureConfig::default()
     })
 }
@@ -237,11 +247,50 @@ fn send_hint(e: echosync_sender::Error) -> Box<dyn std::error::Error> {
 }
 
 /// Records the system output to a WAV file: checks capture without a network.
+/// Lists the media players here, or sends the first one a command.
+fn players(args: &[String]) -> Result<()> {
+    use echosync_media::Command;
+    let list = echosync_media::players()?;
+    let command = match opt(args, "--send", String::new())?.as_str() {
+        "" => None,
+        "play" => Some(Command::PlayPause),
+        "next" => Some(Command::Next),
+        "previous" => Some(Command::Previous),
+        other => return Err(format!("unknown command {other:?}").into()),
+    };
+    if let Some(command) = command {
+        let p = list.first().ok_or("no media player is running")?;
+        echosync_media::send(&p.id, command)?;
+        println!("sent to {}", p.app);
+        return Ok(());
+    }
+    for p in &list {
+        println!(
+            "{}  {} ({}): {:?}, music: {}, \"{}\" by \"{}\"",
+            if p.playing { "playing" } else { "paused " },
+            p.app,
+            p.id,
+            p.kind,
+            p.is_music(),
+            p.title,
+            p.artist
+        );
+    }
+    if list.is_empty() {
+        println!("no media player is running");
+    }
+    Ok(())
+}
+
 fn capture(args: &[String]) -> Result<()> {
     let path = args.first().ok_or("capture needs an output .wav path")?;
     let seconds: f32 = opt(args, "--seconds", 5.0)?;
     let config = capture_config(args)?;
     let mut stream = open_system_capture(config.clone())?;
+    let latency_ms: u64 = opt(args, "--latency-ms", 0)?;
+    if latency_ms > 0 {
+        stream.set_latency(std::time::Duration::from_millis(latency_ms));
+    }
 
     let frame_len = (config.sample_rate / 100) as usize * config.channels as usize;
     let total_frames = (seconds * 100.0) as usize;
@@ -419,7 +468,7 @@ fn receive(args: &[String]) -> Result<()> {
              late={} dup={} resets={} depth={} bad={} \
              | out: queued={}ms device-underrun={}ms peak={:.2} \
              | buffer: target={}ms level={}ms jitter={:.1}ms spike={:.0}ms drift={:+.0}ppm \
-             | rtt={:.1}ms",
+             | rtt={:.1}ms playout={}ms device={}ms",
             s.received,
             s.kbps,
             s.played,
@@ -441,7 +490,9 @@ fn receive(args: &[String]) -> Result<()> {
             s.jitter_ms,
             s.spike_ms,
             s.drift_ppm,
-            s.rtt_ms
+            s.rtt_ms,
+            s.playout_ms,
+            s.device_ms
         ),
         Event::Warning(w) => eprintln!("{w}"),
     }

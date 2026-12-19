@@ -79,10 +79,12 @@
     <div class="field">
       <span>Mode</span>
       <div class="segmented" role="radiogroup" aria-label="Mode">
+        <button type="button" data-mode="auto" title="Media while a player runs that can wait for the sound, live otherwise">Auto</button>
         <button type="button" data-mode="media" title="Films, video, music: buffers more, no dropouts">Media</button>
         <button type="button" data-mode="live" title="Games, calls: lowest latency">Live</button>
       </div>
     </div>
+    <p class="muted small" id="mode-note" hidden></p>
     <button type="button" class="primary" id="send-toggle">Start sending</button>
     <p class="status" id="send-status"></p>
     <button type="button" class="link" id="send-help" hidden>Help with this</button>
@@ -139,6 +141,15 @@
     <h3>The other device asks to be paired again</h3>
     <p>One of the two has removed the other. Choose "Pair a device" here and
       scan the code with the phone.</p>
+    <h3>A video's sound comes late</h3>
+    <p class="only-linux" hidden>Video players keep in sync by themselves when
+      "From" is "Everything on this PC" or one app. They need a few seconds
+      after the sound starts.</p>
+    <p class="only-windows" hidden>Windows players cannot know how late the
+      other device plays. Choose the mode "Live" for the shortest delay. Or
+      set the "Latency" shown while sending as the audio delay in your player,
+      with a minus sign: in VLC "Audio track synchronization" (Tools, Track
+      Synchronization), in mpv <code>audio-delay</code>.</p>
     <h3>Changing the port</h3>
     <p>Only needed when another program uses it. Paired devices on the same
       network find the new port by themselves.</p>

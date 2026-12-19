@@ -33,16 +33,17 @@ too; add new ones the same way.
 |---|---|
 | `crates/echosync-proto` | Wire format: audio header, control messages (`CONTROL_VERSION`; bump it when `Control` or `ReceiverReport` change) |
 | `crates/echosync-core` | Codecs, jitter buffer, jitter estimator, drift control, rate adaptation |
-| `crates/echosync-audio` | Capture (WASAPI loopback, PipeWire monitor; one app: process loopback, an EchoSync virtual sink) and playback (WASAPI, PipeWire, AAudio); lists outputs and apps |
+| `crates/echosync-audio` | Capture (WASAPI loopback, PipeWire monitor; one app: process loopback; on Linux EchoSync's own output, which tells players their latency) and playback (WASAPI, PipeWire, AAudio); lists outputs and apps |
 | `crates/echosync-net` | QUIC sessions (quinn), identity, PIN pairing (SPAKE2), pairing codes, mDNS |
 | `crates/echosync-receiver` | The receive loop as a library (CLI and Android app) |
 | `crates/echosync-sender` | The send loop as a library (CLI and desktop app): finding/pairing a receiver, capture, encoding, rate adaptation, reconnection |
+| `crates/echosync-media` | The media players running here (Windows media sessions, MPRIS): what plays, play/pause/next/previous |
 | `crates/echosync-ffi` | UniFFI bindings for the Android app; the phone's buffer limits |
 | `crates/echosync-cli` | `echosync send / receive / pair / discover / devices / capture / compare / testsignal` |
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |
 | `apps/desktop` | M5: Tauri 2 tray app (`echosync-desktop`), its own Cargo workspace; see its README |
 | `infra/windows-vm` | The Windows VM's setup as code (WinGet configuration + `setup.ps1`) |
-| `tools/` | `soak.sh` + `soak_report.py` (long runs to a phone), `vm-windows.sh` |
+| `tools/` | `soak.sh` + `soak_report.py` (long runs to a phone), `lipsync.py` (picture against sound, Linux), `vm-windows.sh` |
 
 ## Development machines
 

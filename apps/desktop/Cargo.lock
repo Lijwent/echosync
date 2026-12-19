@@ -1007,6 +1007,7 @@ name = "echosync-audio"
 version = "0.1.0"
 dependencies = [
  "echosync-core",
+ "libc",
  "ndk",
  "pipewire",
  "rtrb",
@@ -1027,6 +1028,7 @@ name = "echosync-desktop"
 version = "0.1.0"
 dependencies = [
  "echosync-audio",
+ "echosync-media",
  "echosync-net",
  "echosync-proto",
  "echosync-receiver",
@@ -1037,6 +1039,14 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+]
+
+[[package]]
+name = "echosync-media"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "zbus",
 ]
 
 [[package]]

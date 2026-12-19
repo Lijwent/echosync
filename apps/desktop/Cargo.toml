@@ -28,5 +28,6 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 echosync-proto = { path = "../../crates/echosync-proto" }
 echosync-audio = { path = "../../crates/echosync-audio" }
 echosync-net = { path = "../../crates/echosync-net" }
+echosync-media = { path = "../../crates/echosync-media" }
 echosync-receiver = { path = "../../crates/echosync-receiver" }
 echosync-sender = { path = "../../crates/echosync-sender" }

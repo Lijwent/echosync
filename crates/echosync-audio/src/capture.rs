@@ -18,12 +18,17 @@ pub struct CaptureConfig {
     /// Capture only this app (an [`AudioApp::id`], e.g. `firefox.exe` on
     /// Windows) instead of everything the output plays. Windows: process
     /// loopback on the app's process tree; it still plays here too.
-    /// PipeWire: the app's streams are moved to an "EchoSync" virtual sink
-    /// whose monitor is captured; it is then heard only on the receiver.
-    /// `device` is then ignored.
+    /// PipeWire: the app's streams are moved to EchoSync's own output; it is
+    /// then heard only on the receiver. `device` is then ignored.
     ///
     /// [`AudioApp::id`]: crate::AudioApp::id
     pub app: Option<String>,
+    /// PipeWire: make EchoSync's own output the default one while capturing,
+    /// instead of recording what a real output plays. Nothing is heard here,
+    /// and players are told how late they are heard
+    /// ([`CapturedStream::set_latency`]), so videos stay in sync. `device` is
+    /// then ignored. No effect on other systems.
+    pub own_output: bool,
     /// How long `read` waits past the expected arrival time of a frame before
     /// filling it with silence. Covers the gaps when nothing plays: WASAPI
     /// loopback stops delivering data, and a PipeWire sink may suspend.
@@ -40,6 +45,7 @@ impl Default for CaptureConfig {
             channels: 2,
             device: None,
             app: None,
+            own_output: false,
             silence_after: Duration::from_millis(50),
             max_buffered: Duration::from_millis(200),
         }

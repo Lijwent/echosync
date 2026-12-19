@@ -807,7 +807,7 @@ away. In order:
      whichever was last. Android still asks before each sending.
    Not tried: a paired device finding a changed port by itself (it relies on
    mDNS, which does not reach the test VMs).
-5. **Latency reporting and playback modes.** Video players keep lip sync
+5. **Latency reporting and playback modes.** ✅ Video players keep lip sync
    the same way they do with Bluetooth headphones: the audio is the clock.
    The player asks the audio system how late its samples are heard and holds
    each frame back by that much. Bluetooth headsets report their delay (A2DP
@@ -848,6 +848,46 @@ away. In order:
      kernel extension), installed into `/Library/Audio/Plug-Ins/HAL`. It
      reports `kAudioDevicePropertyLatency`, which AVFoundation and players
      compensate for.
+
+   **Step 5, as built** (2026-12-19). ✅
+   - *Control protocol v4.* `ReceiverReport` gained `playout_ms` (arrival to
+     being heard) and `device_ms` (the output device's part: AAudio
+     timestamps, WASAPI's buffer and stream latency, PipeWire's delay). Both
+     ends need this version.
+   - *The sender adds it up:* capture buffer + one frame + Opus's 6.5 ms +
+     RTT/2 + playout. On Windows → moto e22 in media mode: 487–496 ms, of
+     which the phone's output is 19–24 ms. Not checked with a microphone.
+   - *Players are told when it has moved by more than 20 ms* and three
+     reports in a row agree, so a mode switch makes them adjust once.
+   - *The null sink cannot report a latency.* On PipeWire 1.6.2,
+     `latencyOffsetNsec` is accepted and ignored, and `ProcessLatency` is
+     refused. EchoSync's output is now the capture stream itself
+     (`media.class = Audio/Sink`), which publishes a `Latency` param. With
+     300 ms set, clients see exactly 14,400 samples more. It replaced the
+     null sink of step 4 too, so one app's video is in sync as well.
+   - *It is the default output while sending*, and the one before is put
+     back after, unless the user picked another meanwhile. Nothing is heard
+     on the PC, like with Bluetooth headphones. "Heard here too" in the app
+     (no `--own-output` in the CLI) records the real output as before, with
+     no lip sync.
+   - *WirePlumber remembers every configured default output.* A sender that
+     is killed leaves EchoSync's as the configured one; the session manager
+     falls back to the user's own, and the next sender puts that back. The
+     sink for one app has its own name, `echosync-app`: with the same name
+     it became the default after such a kill, and recorded everything.
+   - *A receiver on the same PC is kept on the real output.* Following the
+     default, it played into EchoSync's own output: a feedback loop.
+   - *Lip sync measured* with `tools/lipsync.py` on the Ubuntu VM (a clip
+     that flashes and beeps at once; beep heard after the flash, median of
+     10–12): mpv +6 ms (PipeWire) and +10 ms (Pulse) at 124 ms of latency;
+     with a 350 ms buffer (400 ms of latency), mpv +1 ms and Firefox 154
+     +16 ms. Single beeps are within ±40 ms.
+   - *Auto mode* (`echosync-media` crate: Windows media sessions, MPRIS):
+     media while a player plays that is told the latency (Linux), or that
+     only plays music (Windows); live otherwise, after 10 s without one. It
+     is the default for new installs of the desktop app.
+   - *Windows* shows the latency while sending, and the Help section says
+     where to type it in VLC and mpv.
 6. **Installers:** NSIS on Windows with the firewall rule (below), `.deb`
    and AppImage on Linux with the firewalld/ufw profiles. Autostart option.
 7. **Exit test:** on a fresh Windows VM, install, pair the phone by scanning

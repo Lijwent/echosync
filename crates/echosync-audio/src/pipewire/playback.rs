@@ -1,11 +1,12 @@
 //! Linux playback: a PipeWire output stream, auto-connected to the default sink.
 
-use super::{connect, err, negotiated_format, start, stream_props};
+use super::{connect, err, negotiated_format, start, stream_props, Running};
 use crate::backend::AudioError;
 use crate::playback::PlaybackConfig;
 use crate::playback_stream::{self, PlaybackReader, PlaybackStream};
 use pipewire as pw;
 use pw::spa;
+use std::sync::atomic::Ordering;
 
 struct UserData {
     reader: PlaybackReader,
@@ -17,7 +18,7 @@ struct UserData {
 pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError> {
     let (reader, pending) = playback_stream::channel(&config);
     let state = reader.state.clone();
-    let guard = start("echosync-pw-playback", state, move |core, _| {
+    let guard = start("echosync-pw-playback", state, move |core| {
         let props = stream_props(
             "Playback",
             "echosync-playback",
@@ -47,6 +48,14 @@ pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError>
             })
             .process(|stream, ud| {
                 // Real-time thread: no allocation, no blocking.
+                if let Ok(t) = stream.time() {
+                    let rate = t.rate();
+                    if rate.denom > 0 {
+                        let us = t.delay().max(0) as u64 * rate.num as u64 * 1_000_000
+                            / rate.denom as u64;
+                        ud.reader.state.latency_us.store(us, Ordering::Relaxed);
+                    }
+                }
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
@@ -88,8 +97,12 @@ pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError>
             spa::utils::Direction::Output,
             config.sample_rate,
             config.channels,
+            true,
         )?;
-        Ok(Box::new((stream, listener)))
+        Ok(Running {
+            keep: Box::new((listener, stream)),
+            set_latency: None,
+        })
     })?;
     Ok(pending.finish(Box::new(guard)))
 }

@@ -20,3 +20,4 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Di
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { version = "0.9.0", features = ["audio", "api-level-26"] }
+libc = "0.2"

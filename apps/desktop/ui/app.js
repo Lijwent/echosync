@@ -72,6 +72,13 @@ function render() {
     b.setAttribute("aria-checked", String(b.dataset.mode === s.settings.mode));
   }
 
+  const note = s.settings.mode === "auto" && s.sendingMode;
+  $("mode-note").textContent = note === "media" ? "Media now: buffering more, no dropouts."
+    : note === "live" ? "Live now: lowest latency." : "";
+  show($("mode-note"), !!note);
+  for (const el of document.querySelectorAll(".only-linux")) show(el, s.linux);
+  for (const el of document.querySelectorAll(".only-windows")) show(el, !s.linux);
+
   const btn = $("send-toggle");
   btn.textContent = s.sending ? "Stop sending" : "Start sending";
   btn.classList.toggle("stop", s.sending);
@@ -120,9 +127,9 @@ async function loadOutputs() {
   if (state) renderOutputs();
 }
 
-/// "Default output", the outputs, and a chosen one that is not there now.
-function outputOptions(chosen, prefix) {
-  const options = [new Option("Default output", "")];
+/// The outputs after `first`, and a chosen one that is not there now.
+function outputOptions(chosen, prefix, first) {
+  const options = first;
   for (const o of outputs) options.push(new Option(o.name, prefix + o.id));
   if (chosen && !outputs.some((o) => o.id === chosen)) {
     options.push(new Option(`${chosen} (not connected)`, prefix + chosen));
@@ -134,10 +141,12 @@ function renderOutputs() {
   const s = state.settings;
   const play = $("playback-device");
   if (document.activeElement !== play) {
-    play.replaceChildren(...outputOptions(s.playback_device, ""));
+    play.replaceChildren(...outputOptions(s.playback_device, "", [new Option("Default output", "")]));
     play.value = s.playback_device || "";
   }
-  // "From": an output (out:ID), or only one app (app:ID).
+  // "From": everything, an output (out:ID), or only one app (app:ID). On
+  // Linux, everything goes through EchoSync's own output, or is recorded
+  // from the default one (shared).
   const from = $("capture-device");
   if (document.activeElement !== from) {
     const group = document.createElement("optgroup");
@@ -151,9 +160,14 @@ function renderOutputs() {
       none.disabled = true;
       group.append(none);
     }
-    from.replaceChildren(...outputOptions(s.capture_device, "out:"), group);
+    const first = state.linux
+      ? [new Option("Everything on this PC (silent here)", ""),
+         new Option("Everything on this PC (heard here too)", "shared")]
+      : [new Option("Default output", "")];
+    from.replaceChildren(...outputOptions(s.capture_device, "out:", first), group);
     from.value = s.capture_app ? "app:" + s.capture_app
-      : s.capture_device ? "out:" + s.capture_device : "";
+      : s.capture_device ? "out:" + s.capture_device
+      : state.linux && s.capture_shared ? "shared" : "";
   }
 }
 
@@ -327,6 +341,7 @@ function onSender(e) {
     case "stats": {
       const r = e.receiver;
       stats($("send-stats"), [
+        ["Latency", e.latencyMs !== null ? `${e.latencyMs} ms` : "…"],
         ["Bitrate", `${e.kbps} kbps`],
         ["Round trip", `${e.rttMs} ms`],
         ["Receiver buffer", r ? `${r.levelMs} / ${r.targetMs} ms` : "…"],
@@ -494,6 +509,7 @@ $("capture-device").addEventListener("change", (ev) => {
   invoke("set_capture", {
     device: v.startsWith("out:") ? v.slice(4) : null,
     onlyApp: v.startsWith("app:") ? v.slice(4) : null,
+    shared: v === "shared",
   });
 });
 $("playback-device").addEventListener("change", (ev) => {

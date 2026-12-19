@@ -99,6 +99,7 @@ pub struct CapturedStream {
     anchor: Option<(Instant, u64)>,
     frames_read: u64,
     stats: CaptureStats,
+    set_latency: Option<SetLatency>,
     /// Stops the backend thread when dropped. Declared last: dropped after the consumer.
     _guard: Box<dyn Send>,
 }
@@ -138,6 +139,20 @@ impl CapturedStream {
     pub fn buffered(&self) -> Duration {
         let frames = self.consumer.slots() / self.channels as usize;
         Duration::from_secs_f64(frames as f64 / self.sample_rate as f64)
+    }
+
+    /// Whether [`Self::set_latency`] reaches the apps being captured.
+    pub fn reports_latency(&self) -> bool {
+        self.set_latency.is_some()
+    }
+
+    /// Tells the apps being captured how late their audio is heard, so that
+    /// a video player can hold the picture back by as much. Each change
+    /// makes players adjust: call it when the latency really moved.
+    pub fn set_latency(&self, latency: Duration) {
+        if let Some(set) = &self.set_latency {
+            set(latency)
+        }
     }
 
     /// Drops everything captured so far; the next read waits for new audio.
@@ -238,6 +253,9 @@ impl AudioSource for CapturedStream {
     }
 }
 
+/// Passes a latency on to the backend.
+pub(crate) type SetLatency = Box<dyn Fn(Duration) + Send>;
+
 /// A stream whose backend is not started yet.
 pub(crate) struct PendingStream {
     consumer: Consumer<Sample>,
@@ -260,7 +278,20 @@ impl PendingStream {
             anchor: None,
             frames_read: 0,
             stats: CaptureStats::default(),
+            set_latency: None,
             _guard: guard,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn finish_with_latency(
+        self,
+        guard: Box<dyn Send>,
+        set_latency: SetLatency,
+    ) -> CapturedStream {
+        CapturedStream {
+            set_latency: Some(set_latency),
+            ..self.finish(guard)
         }
     }
 }
@@ -275,6 +306,7 @@ mod tests {
             channels: 2,
             device: None,
             app: None,
+            own_output: false,
             silence_after: Duration::from_millis(30),
             max_buffered: Duration::from_millis(100),
         }

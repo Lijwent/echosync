@@ -272,7 +272,7 @@ fn print_stats(s: &echosync_sender::Stats) {
     let receiver_info = match &s.report {
         Some(r) => format!(
             " | receiver: concealed={} underrun={} dev-underrun={}ms jitter={:.1}ms \
-             buffer={}/{}ms drift={:+}ppm gaps={}/{}/{}ms{}",
+             buffer={}/{}ms drift={:+}ppm gaps={}/{}/{}ms{} latency={}ms device={}ms",
             r.concealed,
             r.underruns,
             r.device_underrun_ms,
@@ -284,7 +284,9 @@ fn print_stats(s: &echosync_sender::Stats) {
             r.max_gap_loop_ms,
             r.max_loop_ms,
             s.loss_pct
-                .map_or(String::new(), |l| format!(" loss={l:.1}%"))
+                .map_or(String::new(), |l| format!(" loss={l:.1}%")),
+            s.latency.map_or(0, |l| l.as_millis()),
+            r.device_ms
         ),
         None => " | receiver: no report yet".to_string(),
     };

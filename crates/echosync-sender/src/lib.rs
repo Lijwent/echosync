@@ -9,6 +9,7 @@
 //! or changes the playback mode from another thread.
 
 mod connect;
+mod latency;
 mod source;
 
 pub use connect::{is_paired, Target, CODE_LIFETIME};
@@ -22,6 +23,7 @@ use echosync_net::{
     DatagramError, Fingerprint, Identity, LinkStats, NetError, PeerInfo, TrustStore,
 };
 use echosync_proto::{AudioHeader, Codec, Control, ReceiverReport, RejectReason, StreamConfig};
+use latency::LatencyTracker;
 use source::Ticker;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,6 +244,9 @@ pub struct Stats {
     pub report: Option<ReceiverReport>,
     /// Loss seen by rate adaptation, when it runs.
     pub loss_pct: Option<f64>,
+    /// How late the audio is heard on the receiver, from its being played
+    /// here. `None` until the receiver plays.
+    pub latency: Option<Duration>,
 }
 
 /// Something the user may want to know about.
@@ -532,6 +537,7 @@ pub fn run(
     c.host.event(Event::SourceStarted);
 
     let mut mode = opts.mode;
+    let mut latency = LatencyTracker::default();
     let mut pcm = vec![0.0f32; frame_len];
     let mut payload = Vec::new();
     let mut rng = 0x2545_F491_4F6C_DD1Du64; // xorshift; no dependency needed
@@ -584,6 +590,9 @@ pub fn run(
         // Longest gap between two sends this second (sender-side stalls).
         let mut last_send: Option<Instant> = None;
         let mut max_send_gap = Duration::ZERO;
+        latency.restart();
+        // Captured audio left waiting after each read, smoothed.
+        let mut waiting = 0.0f64;
         // Captured while connecting, or while waiting (minutes, perhaps) to
         // be paired again: the receiver would play that old sound first.
         if let Input::Capture(c) = &mut input {
@@ -591,7 +600,10 @@ pub fn run(
         }
         while !controls.stopped() && (frames == 0 || summary.frames < frames) {
             match &mut input {
-                Input::Capture(c) => c.read(&mut pcm)?,
+                Input::Capture(c) => {
+                    c.read(&mut pcm)?;
+                    waiting += 0.02 * (c.buffered().as_secs_f64() - waiting);
+                }
                 Input::Timed(s, ticker) => {
                     ticker.wait();
                     s.read(&mut pcm)?;
@@ -640,6 +652,18 @@ pub fn run(
             while let Some(msg) = session.try_recv_control() {
                 let Control::Report(r) = msg else { continue };
                 report = Some(r);
+                let measured = latency::end_to_end(
+                    codec_kind,
+                    Duration::from_millis(cfg.frame_ms as u64),
+                    Duration::from_secs_f64(waiting),
+                    session.rtt(),
+                    &r,
+                );
+                if let (Some(l), Input::Capture(c)) =
+                    (measured.and_then(|l| latency.add(l)), &input)
+                {
+                    c.set_latency(l);
+                }
                 if !adapt {
                     continue;
                 }
@@ -676,6 +700,7 @@ pub fn run(
                     capture,
                     report,
                     loss_pct: adapt.then(|| adapter.loss_pct()),
+                    latency: latency.current(),
                 }));
                 last_report = Instant::now();
                 max_send_gap = Duration::ZERO;

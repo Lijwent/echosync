@@ -96,6 +96,9 @@ fn list_here() -> Result<Vec<OutputDevice>, String> {
             let Some(id) = props.get(*pw::keys::NODE_NAME) else {
                 return;
             };
+            if crate::pipewire::app::is_our_sink(id) {
+                return; // Ours, not an output of the machine.
+            }
             let name = props
                 .get(*pw::keys::NODE_DESCRIPTION)
                 .or_else(|| props.get(*pw::keys::NODE_NICK))

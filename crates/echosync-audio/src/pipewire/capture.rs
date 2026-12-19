@@ -1,37 +1,63 @@
-//! Linux capture: a PipeWire input stream on the default sink's monitor.
+//! Linux capture, in one of two ways:
 //!
-//! `stream.capture.sink = true` tells the session manager (WirePlumber) to link
-//! the stream to the *monitor* ports of the default sink, so it records what is
-//! being played. With [`CaptureConfig::app`], that sink is EchoSync's own
-//! virtual sink, with the app's streams moved to it ([`super::app`]).
+//! - **An output's monitor.** `stream.capture.sink = true` tells the session
+//!   manager (WirePlumber) to link our input stream to the *monitor* ports of
+//!   the default (or given) sink, so it records what is being played.
+//! - **Our own output.** The stream is itself a sink that apps play to
+//!   ([`super::app`]); nothing is heard here. It can tell them
+//!   how late their audio is heard, which a video player uses to hold the
+//!   picture back. (A `support.null-audio-sink` cannot: PipeWire 1.6.2
+//!   ignores `latencyOffsetNsec` on it and refuses `ProcessLatency`.)
 
-use super::app::{AppMover, SINK_NAME};
-use super::{connect, err, negotiated_format, roundtrip, start, stream_props};
+use super::app::{Routed, Router};
+use super::{connect, err, latency_param, negotiated_format, start, stream_props, Running};
 use crate::backend::AudioError;
 use crate::capture::CaptureConfig;
 use crate::capture_stream::CapturedStream;
 use pipewire as pw;
 use pw::spa;
+use pw::spa::pod::Pod;
+
+/// Properties of the stream as a sink.
+fn sink_props(config: &CaptureConfig, name: &str) -> pw::properties::PropertiesBox {
+    pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CLASS => "Audio/Sink",
+        *pw::keys::APP_NAME => "EchoSync",
+        *pw::keys::NODE_NAME => name,
+        *pw::keys::NODE_DESCRIPTION => "EchoSync",
+        "audio.position" => if config.channels == 1 { "MONO" } else { "FL,FR" },
+        "node.virtual" => "true",
+        *pw::keys::NODE_LATENCY =>
+            format!("{}/{}", config.sample_rate / 100, config.sample_rate),
+        // Never the default output by itself: any real one wins over it.
+        "priority.session" => "-1",
+        "session.suspend-timeout-seconds" => "0",
+    }
+}
 
 pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> {
     let (writer, pending) = CapturedStream::channel(&config);
     let state = writer.shared.clone();
-    let guard = start("echosync-pw-capture", state, move |core, mainloop| {
-        let mover = match &config.app {
-            Some(app) => {
-                let m = AppMover::start(core, app, config.sample_rate, config.channels)?;
-                // The sink must exist before the stream asks for it.
-                roundtrip(core, mainloop);
-                Some(m)
-            }
-            None => None,
+    let routed = match &config.app {
+        Some(app) => Some(Routed::App(app.clone())),
+        None if config.own_output => Some(Routed::Everything),
+        None => None,
+    };
+    let is_sink = routed.is_some();
+    let guard = start("echosync-pw-capture", state, move |core| {
+        let props = if let Some(r) = &routed {
+            sink_props(&config, r.sink_name())
+        } else {
+            let mut props = stream_props(
+                "Capture",
+                "echosync-capture",
+                config.sample_rate,
+                config.device.as_deref(),
+            );
+            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+            props
         };
-        let target = match mover {
-            Some(_) => Some(SINK_NAME),
-            None => config.device.as_deref(),
-        };
-        let mut props = stream_props("Capture", "echosync-capture", config.sample_rate, target);
-        props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
         let stream = pw::stream::StreamRc::new(core.clone(), "EchoSync system capture", props)
             .map_err(err("stream"))?;
 
@@ -75,13 +101,36 @@ pub(crate) fn open(config: CaptureConfig) -> Result<CapturedStream, AudioError> 
             .register()
             .map_err(err("stream listener"))?;
 
+        let router = routed.map(|r| Router::start(core, r)).transpose()?;
         connect(
             &stream,
             spa::utils::Direction::Input,
             config.sample_rate,
             config.channels,
+            !is_sink,
         )?;
-        Ok(Box::new((stream, listener, mover)))
+        let sink = stream.clone();
+        Ok(Running {
+            set_latency: Some(Box::new(move |latency| {
+                if let Ok(pod) = latency_param(latency) {
+                    if let Some(pod) = Pod::from_bytes(&pod) {
+                        // Failing leaves the previous value: nothing to do.
+                        let _ = sink.update_params(&mut [pod]);
+                    }
+                }
+            })),
+            // Dropped in this order: what was routed goes back first.
+            keep: Box::new((router, listener, stream)),
+        })
     })?;
+    if is_sink {
+        let sender = guard.sender();
+        return Ok(pending.finish_with_latency(
+            Box::new(guard),
+            Box::new(move |latency| {
+                let _ = sender.send(super::Msg::Latency(latency));
+            }),
+        ));
+    }
     Ok(pending.finish(Box::new(guard)))
 }

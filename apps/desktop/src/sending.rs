@@ -2,9 +2,10 @@
 //! turns its events into messages for the window.
 
 use crate::state::{App, Found, SenderRun, UiInput};
-use crate::{pairing, qr_svg, show_window, tray};
+use crate::{auto_mode, pairing, qr_svg, show_window, tray};
 use echosync_audio::CaptureConfig;
 use echosync_net::Fingerprint;
+use echosync_proto::PlaybackMode;
 use echosync_sender::{CodeReason, Controls, Event, Host, SendError, SenderOptions, Source, Typed};
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc};
@@ -22,15 +23,20 @@ pub fn start(app: &AppHandle) {
     let controls = Arc::new(Controls::new());
     let (tx, rx) = mpsc::channel();
     let chosen = inner.settings.receiver.clone();
-    let opts = SenderOptions {
+    // A fixed mode, or live until the players are asked (on the thread
+    // below: it takes a moment).
+    let fixed_mode = inner.settings.fixed_mode();
+    let told = inner.settings.players_know_latency();
+    let mut opts = SenderOptions {
         target: inner.settings.receiver.clone(),
         name: state.name.clone(),
         source: Source::System(CaptureConfig {
             device: inner.settings.capture_device.clone(),
             app: inner.settings.capture_app.clone(),
+            own_output: inner.settings.own_output(),
             ..CaptureConfig::default()
         }),
-        mode: inner.settings.mode(),
+        mode: fixed_mode.unwrap_or(PlaybackMode::Live),
         ..SenderOptions::default()
     };
     inner.sender = Some(SenderRun {
@@ -39,6 +45,7 @@ pub fn start(app: &AppHandle) {
         input: tx,
         connected: None,
         pairing: false,
+        mode: opts.mode,
     });
     drop(inner);
 
@@ -47,6 +54,13 @@ pub fn start(app: &AppHandle) {
         .name("sender".into())
         .spawn(move || {
             let state = app2.state::<App>();
+            if fixed_mode.is_none() {
+                opts.mode = auto_mode::starting_mode(told);
+                let mut inner = state.lock();
+                if let Some(s) = inner.sender.as_mut().filter(|s| s.id == id) {
+                    s.mode = opts.mode;
+                }
+            }
             let mut host = Gui::new(app2.clone(), "sender", id, rx, controls.clone());
             let result = state.trust().map_err(Problem::other).and_then(|mut trust| {
                 echosync_sender::run(opts, &state.identity, &mut trust, &controls, &mut host)
@@ -395,6 +409,7 @@ fn sender_event(event: Event) -> Value {
             "kbps": s.kbps.round(),
             "rttMs": (s.link.rtt.as_secs_f64() * 1e4).round() / 10.0,
             "lossPct": s.loss_pct,
+            "latencyMs": s.latency.map(|l| l.as_millis() as u64),
             "buffered": s.capture.map(|c| c.buffered.as_millis() as u64),
             "receiver": s.report.map(|r| json!({
                 "levelMs": r.buffer_level_ms,

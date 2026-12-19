@@ -22,19 +22,41 @@ use pw::spa::pod::Pod;
 use std::any::Any;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub(crate) use app::stream_app;
 
+/// What a PipeWire thread is asked to do.
+pub(crate) enum Msg {
+    Quit,
+    /// Tell the apps playing to our sink how late they are heard.
+    Latency(Duration),
+}
+
+/// What [`start`]'s setup returns.
+pub(crate) struct Running {
+    /// Must stay alive while the thread runs.
+    pub keep: Box<dyn Any>,
+    /// Handles [`Msg::Latency`].
+    pub set_latency: Option<Box<dyn Fn(Duration)>>,
+}
+
 /// Stops the PipeWire thread when dropped.
 pub(crate) struct Guard {
-    quit: Option<pw::channel::Sender<()>>,
+    quit: Option<pw::channel::Sender<Msg>>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    pub fn sender(&self) -> pw::channel::Sender<Msg> {
+        self.quit.clone().expect("taken only on drop")
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(quit) = self.quit.take() {
-            let _ = quit.send(());
+            let _ = quit.send(Msg::Quit);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -48,15 +70,12 @@ pub(crate) fn err(what: &'static str) -> impl Fn(pw::Error) -> String {
 
 /// Starts a PipeWire thread. `setup` runs on that thread: it creates and
 /// connects the stream, and returns whatever must stay alive while it runs.
-/// It may run the main loop itself ([`roundtrip`]).
 pub(crate) fn start(
     thread_name: &str,
     state: Arc<BackendState>,
-    setup: impl FnOnce(&pw::core::CoreRc, &pw::main_loop::MainLoopRc) -> Result<Box<dyn Any>, String>
-        + Send
-        + 'static,
+    setup: impl FnOnce(&pw::core::CoreRc) -> Result<Running, String> + Send + 'static,
 ) -> Result<Guard, AudioError> {
-    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let (quit_tx, quit_rx) = pw::channel::channel::<Msg>();
     let thread = backend::spawn(thread_name, state, move |ready| {
         pw::init();
         let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(err("main loop"))?;
@@ -64,15 +83,22 @@ pub(crate) fn start(
         let core = context.connect_rc(None).map_err(err(
             "cannot connect to the PipeWire daemon (is PipeWire running?)",
         ))?;
-        let keep_alive = setup(&core, &mainloop)?;
+        let Running { keep, set_latency } = setup(&core)?;
         let ml = mainloop.clone();
-        let quit = quit_rx.attach(mainloop.loop_(), move |()| ml.quit());
+        let quit = quit_rx.attach(mainloop.loop_(), move |msg| match msg {
+            Msg::Quit => ml.quit(),
+            Msg::Latency(d) => {
+                if let Some(set) = &set_latency {
+                    set(d)
+                }
+            }
+        });
         let _ = ready.send(Ok(()));
         mainloop.run();
         drop(quit);
         // Dropping may send last requests (an app capture gives the app's
         // streams back): let them reach the daemon before disconnecting.
-        drop(keep_alive);
+        drop(keep);
         roundtrip(&core, &mainloop);
         Ok(())
     })?;
@@ -168,23 +194,47 @@ pub(crate) fn format_param(rate: u32, channels: u16) -> Result<Vec<u8>, String> 
     .map_err(|e| format!("format pod: {e:?}"))
 }
 
+/// Serializes a `Latency` param: what plays into our sink is heard this
+/// much later.
+pub(crate) fn latency_param(latency: Duration) -> Result<Vec<u8>, String> {
+    use spa::pod::{Property, Value};
+    let ns = latency.as_nanos().min(i64::MAX as u128) as i64;
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamLatency.as_raw(),
+        id: spa::param::ParamType::Latency.as_raw(),
+        properties: vec![
+            Property::new(
+                spa::sys::SPA_PARAM_LATENCY_direction,
+                Value::Id(spa::utils::Id(spa::sys::SPA_DIRECTION_INPUT)),
+            ),
+            Property::new(spa::sys::SPA_PARAM_LATENCY_minNs, Value::Long(ns)),
+            Property::new(spa::sys::SPA_PARAM_LATENCY_maxNs, Value::Long(ns)),
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .map_err(|e| format!("latency pod: {e:?}"))
+}
+
 /// Connects `stream` with the fixed format and the usual flags.
+/// `autoconnect`: the session manager links it; not for a sink.
 pub(crate) fn connect(
     stream: &pw::stream::Stream,
     direction: spa::utils::Direction,
     rate: u32,
     channels: u16,
+    autoconnect: bool,
 ) -> Result<(), String> {
     let format_pod = format_param(rate, channels)?;
+    let mut flags = pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS;
+    if autoconnect {
+        flags |= pw::stream::StreamFlags::AUTOCONNECT;
+    }
     let mut params = [Pod::from_bytes(&format_pod).ok_or("invalid format pod")?];
     stream
-        .connect(
-            direction,
-            None,
-            pw::stream::StreamFlags::AUTOCONNECT
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
-            &mut params,
-        )
+        .connect(direction, None, flags, &mut params)
         .map_err(err("stream connect"))
 }

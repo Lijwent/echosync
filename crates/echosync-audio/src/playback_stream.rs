@@ -113,6 +113,13 @@ impl PlaybackStream {
         Duration::from_secs_f64(frames as f64 / self.sample_rate as f64)
     }
 
+    /// How much later the device plays what it takes from the queue: its
+    /// own buffer, the system's mixer, and (if the system knows it) the
+    /// delay of Bluetooth headphones. Zero until known.
+    pub fn device_latency(&self) -> Duration {
+        Duration::from_micros(self.state.latency_us.load(Ordering::Relaxed))
+    }
+
     pub fn stats(&self) -> PlaybackStats {
         let ch = self.channels as u64;
         PlaybackStats {

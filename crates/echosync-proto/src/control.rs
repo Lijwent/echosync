@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Version of the control protocol, exchanged in [`Control::Hello`].
 /// v2: [`ReceiverReport`] gained underrun counters and stall timers.
 /// v3: [`Control::Mode`].
-pub const CONTROL_VERSION: u16 = 3;
+/// v4: [`ReceiverReport`] gained the playout latency.
+pub const CONTROL_VERSION: u16 = 4;
 
 /// Largest control frame accepted. Real messages are well under 1 KB.
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
@@ -180,6 +181,11 @@ pub struct ReceiverReport {
     pub max_gap_net_ms: u16,
     pub max_gap_loop_ms: u16,
     pub max_loop_ms: u16,
+    /// Time from a packet's arrival to its audio being heard: both buffers
+    /// and the output device. 0 while nothing plays.
+    pub playout_ms: u16,
+    /// The output device's part of it (large with Bluetooth headphones).
+    pub device_ms: u16,
 }
 
 /// Serializes `msg` as one length-prefixed frame.
@@ -267,6 +273,8 @@ mod tests {
                 max_gap_net_ms: 12,
                 max_gap_loop_ms: 14,
                 max_loop_ms: 3,
+                playout_ms: 75,
+                device_ms: 12,
             }),
             Control::Stop,
             Control::Mode(PlaybackMode::Live),

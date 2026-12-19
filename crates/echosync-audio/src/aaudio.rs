@@ -11,9 +11,10 @@ use crate::playback::PlaybackConfig;
 use crate::playback_stream::{self, PlaybackReader, PlaybackStream};
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioError as NdkError, AudioFormat, AudioPerformanceMode,
-    AudioSharingMode, AudioStream, AudioStreamBuilder,
+    AudioSharingMode, AudioStream, AudioStreamBuilder, Clockid,
 };
 use std::cell::UnsafeCell;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,12 +88,42 @@ pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError>
                     if watch.strong_count() == 0 {
                         return Ok(());
                     }
+                    if let Some(l) = latency(&stream, config.sample_rate) {
+                        thread_state
+                            .latency_us
+                            .store(l.as_micros() as u64, Ordering::Relaxed);
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
     })?;
     Ok(pending.finish(Box::new(Guard(alive))))
+}
+
+/// When the next frame written will be heard, from when an earlier one was
+/// (AAudio's timestamp covers the mixer and the hardware, and Bluetooth if
+/// the headset reports its delay). `None` until the device is running.
+fn latency(stream: &AudioStream, sample_rate: u32) -> Option<Duration> {
+    let t = stream.timestamp(Clockid::Monotonic).ok()?;
+    let written = stream.frames_written();
+    let now = monotonic_ns();
+    let ahead = (written - t.frame_position) as f64 / sample_rate as f64;
+    let secs = ahead - (now - t.time_nanoseconds) as f64 * 1e-9;
+    // Several seconds would be a stale or broken timestamp.
+    (0.0..5.0)
+        .contains(&secs)
+        .then(|| Duration::from_secs_f64(secs))
+}
+
+fn monotonic_ns() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write to.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
 }
 
 fn open_stream(

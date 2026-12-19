@@ -5,7 +5,7 @@ on this PC. It runs the same code as the CLI: `echosync-sender` and
 `echosync-receiver`.
 
 - **Tray menu:** start/stop sending, *Send to* (automatic or a receiver),
-  *Mode* (media/live), *Receive on this PC*, open the window, quit. A left
+  *Mode* (auto/media/live), *Receive on this PC*, open the window, quit. A left
   click opens the window. Closing the window keeps the app in the tray.
 - **Window:** the output (or the one app) to send from and the output to
   play to; paired devices (send, forget); live stats; an activity log.

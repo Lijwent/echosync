@@ -14,13 +14,16 @@ pub struct Settings {
     /// The receiver to send to, by name; `None`: a paired receiver on the
     /// network (or pairing by code when there is none).
     pub receiver: Option<String>,
-    /// "media" or "live".
+    /// "auto" (see `auto_mode`), "media" or "live".
     pub mode: String,
     /// Start receiving when the app starts.
     pub receive_on_start: bool,
     /// The output whose sound is sent (an `OutputDevice::id`); `None`: the
     /// default output.
     pub capture_device: Option<String>,
+    /// Linux: send what the default output plays, which is then heard here
+    /// too, instead of making EchoSync's own output the default one.
+    pub capture_shared: bool,
     /// Send only this app (an `AudioApp::id`) instead of a whole output.
     pub capture_app: Option<String>,
     /// The output received audio plays on; `None`: the default output.
@@ -33,9 +36,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             receiver: None,
-            mode: PlaybackMode::Media.as_str().to_string(),
+            mode: crate::auto_mode::AUTO.to_string(),
             receive_on_start: false,
             capture_device: None,
+            capture_shared: false,
             capture_app: None,
             playback_device: None,
             port: echosync_net::DEFAULT_PORT,
@@ -61,8 +65,19 @@ impl Settings {
         std::fs::write(dir.join(SETTINGS_FILE), text)
     }
 
-    pub fn mode(&self) -> PlaybackMode {
-        self.mode.parse().unwrap_or(PlaybackMode::Media)
+    /// The mode chosen by hand; `None`: automatic.
+    pub fn fixed_mode(&self) -> Option<PlaybackMode> {
+        self.mode.parse().ok()
+    }
+
+    /// Whether everything is sent through EchoSync's own output (Linux).
+    pub fn own_output(&self) -> bool {
+        cfg!(target_os = "linux") && self.capture_device.is_none() && !self.capture_shared
+    }
+
+    /// Whether the players sent from here are told how late they are heard.
+    pub fn players_know_latency(&self) -> bool {
+        self.own_output() || (cfg!(target_os = "linux") && self.capture_app.is_some())
     }
 }
 
@@ -81,6 +96,8 @@ pub struct SenderRun {
     pub connected: Option<(String, Fingerprint)>,
     /// Showing the code, waiting to be paired.
     pub pairing: bool,
+    /// The playback mode asked for last.
+    pub mode: PlaybackMode,
 }
 
 /// "Pair a device" (see `pairing.rs`).
@@ -232,6 +249,8 @@ impl App {
             "fingerprint": self.identity.fingerprint.short(),
             "configDir": self.dir.display().to_string(),
             "settings": inner.settings,
+            "linux": cfg!(target_os = "linux"),
+            "sendingMode": inner.sender.as_ref().map(|s| s.mode.as_str()),
             "sending": inner.sender.is_some(),
             "sendingTo": inner.sender.as_ref().and_then(|s| s.connected.as_ref()).map(|c| &c.0),
             "receiving": inner.receiver.is_some(),
@@ -257,17 +276,19 @@ mod tests {
             mode: "live".into(),
             receive_on_start: true,
             capture_device: Some("Speakers".into()),
+            capture_shared: true,
             capture_app: Some("firefox.exe".into()),
             playback_device: None,
             port: 47123,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);
-        assert_eq!(s.mode(), PlaybackMode::Live);
+        assert_eq!(s.fixed_mode(), Some(PlaybackMode::Live));
+        assert!(!s.own_output());
         // Unknown or missing fields fall back to defaults.
         std::fs::write(dir.join(SETTINGS_FILE), r#"{"mode":"odd","extra":1}"#).unwrap();
         let s = Settings::load(&dir);
-        assert_eq!(s.mode(), PlaybackMode::Media);
+        assert_eq!(s.fixed_mode(), None);
         assert_eq!(s.receiver, None);
         assert_eq!(s.port, 47000);
         std::fs::remove_dir_all(&dir).unwrap();

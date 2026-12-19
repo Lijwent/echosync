@@ -73,7 +73,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             inner.sender.is_some(),
             inner.receiver.is_some(),
             inner.settings.receiver.clone(),
-            inner.settings.mode(),
+            inner.settings.fixed_mode(),
             state.receivers(&inner),
         )
     };
@@ -121,12 +121,20 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     to_items.extend(targets.iter().map(|t| t as &dyn IsMenuItem<Wry>));
     let send_to = Submenu::with_items(app, "Send to", true, &to_items)?;
 
+    let auto_mode = CheckMenuItem::with_id(
+        app,
+        "mode:auto",
+        "Auto (follows what plays)",
+        true,
+        mode.is_none(),
+        None::<&str>,
+    )?;
     let media = CheckMenuItem::with_id(
         app,
         "mode:media",
         "Media (films, music: buffers more, no dropouts)",
         true,
-        mode == echosync_proto::PlaybackMode::Media,
+        mode == Some(echosync_proto::PlaybackMode::Media),
         None::<&str>,
     )?;
     let live = CheckMenuItem::with_id(
@@ -134,10 +142,10 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         "mode:live",
         "Live (games, calls: lowest latency)",
         true,
-        mode == echosync_proto::PlaybackMode::Live,
+        mode == Some(echosync_proto::PlaybackMode::Live),
         None::<&str>,
     )?;
-    let mode_menu = Submenu::with_items(app, "Mode", true, &[&media, &live])?;
+    let mode_menu = Submenu::with_items(app, "Mode", true, &[&auto_mode, &media, &live])?;
 
     let receive = CheckMenuItem::with_id(
         app,

@@ -39,6 +39,9 @@ pub(crate) struct BackendState {
     pub xrun_samples: AtomicU64,
     /// Samples that went through the device callback.
     pub processed_samples: AtomicU64,
+    /// Playback: time from the device callback taking a sample to its being
+    /// heard, as the system estimates it, in microseconds.
+    pub latency_us: AtomicU64,
     /// Set when the backend stops because of an error.
     pub error: Mutex<Option<String>>,
 }

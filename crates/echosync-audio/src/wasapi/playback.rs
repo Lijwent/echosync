@@ -34,6 +34,8 @@ pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError>
         render
             .write_to_device(&bytes, None)
             .map_err(err("prefill"))?;
+        // What follows the buffer, in 100 ns units.
+        let after_us = c.client.get_stream_latency().unwrap_or(0).max(0) as u64 / 10;
         c.client.start_stream().map_err(err("start stream"))?;
         let _ = ready.send(Ok(()));
 
@@ -50,6 +52,11 @@ pub(crate) fn open(config: PlaybackConfig) -> Result<PlaybackStream, AudioError>
                 if frames == 0 {
                     continue;
                 }
+                // These samples go behind the ones still in the buffer, the
+                // middle one after half of `frames` more.
+                let ahead = c.buffer_frames.saturating_sub(frames) + frames / 2;
+                let us = ahead as u64 * 1_000_000 / config.sample_rate as u64 + after_us;
+                reader.state.latency_us.store(us, Ordering::Relaxed);
                 let n = frames * channels;
                 reader.fill(&mut samples[..n]);
                 for (dst, s) in bytes.chunks_exact_mut(4).zip(&samples[..n]) {

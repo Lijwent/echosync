@@ -7,6 +7,7 @@ members = [
     "crates/echosync-net",
     "crates/echosync-receiver",
     "crates/echosync-sender",
+    "crates/echosync-media",
     "crates/echosync-ffi",
     "crates/echosync-cli",
 ]
@@ -24,3 +25,4 @@ echosync-audio = { path = "crates/echosync-audio" }
 echosync-net = { path = "crates/echosync-net" }
 echosync-receiver = { path = "crates/echosync-receiver" }
 echosync-sender = { path = "crates/echosync-sender" }
+echosync-media = { path = "crates/echosync-media" }
