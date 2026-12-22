@@ -262,6 +262,7 @@ impl App {
         json!({
             "name": self.name,
             "fingerprint": self.identity.fingerprint.short(),
+            "version": env!("CARGO_PKG_VERSION"),
             "configDir": self.dir.display().to_string(),
             "settings": inner.settings,
             "linux": cfg!(target_os = "linux"),
@@ -292,6 +293,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_version_as_the_libraries_and_the_phone() {
+        let root = include_str!("../../../Cargo.toml");
+        let line = format!("version = \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(
+            root.lines().any(|l| l == line),
+            "apps/desktop/Cargo.toml and the root Cargo.toml must have the same version"
+        );
+    }
 
     #[test]
     fn settings_roundtrip_and_defaults() {

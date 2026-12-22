@@ -61,6 +61,10 @@ fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version" || a == "-V") {
+        println!("echosync {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let result = match args.first().map(String::as_str) {
         Some("send") => send(&args[1..]),
         Some("receive") => receive(&args[1..]),

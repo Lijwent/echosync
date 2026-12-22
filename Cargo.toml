@@ -13,7 +13,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+# The version of both apps (SemVer). apps/desktop/Cargo.toml has the same,
+# and the Android build reads it from here.
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.82"

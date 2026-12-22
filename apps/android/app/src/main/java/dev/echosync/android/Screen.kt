@@ -112,7 +112,7 @@ fun Screen(
                     style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { heading() },
                 )
-                Muted(listOfNotNull(name, ui.fingerprint).joinToString(" · "))
+                Muted(listOfNotNull(name, ui.fingerprint, "v${BuildConfig.VERSION_NAME}").joinToString(" · "))
             }
 
             if (send.target != null || send.error != null) SendingCard(send, onStopSending, onVolume)

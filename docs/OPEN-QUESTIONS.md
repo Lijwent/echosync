@@ -5,6 +5,23 @@ Decisions and checks that need a person. Remove an entry once it is settled
 
 ## To decide
 
+- **Windows Defender flagged the desktop app** (2026-12-22, on another PC):
+  `Behavior:Win32/DefenseEvasion.A!ml`, a behaviour guessed by its model,
+  not a known threat. The app was run straight from the Desktop, without
+  the installer, unsigned. Likely causes, strongest first: "Allow EchoSync"
+  restarts the app as administrator, switches off the firewall rules that
+  block it and adds one for every network, public ones too; reading every
+  inbound rule at each start; an unknown file outside Program Files. Not
+  confirmed: `Get-NetFirewallRule -DisplayName "EchoSync*"` on that PC tells
+  whether the elevated change ran. Proposed, waiting for a go:
+  1. The app no longer changes the firewall. It points to Windows' "Allow
+     an app through firewall" page instead; only the installer adds the rule.
+  2. The rule is for private networks only, not public ones.
+  3. No reading of all the rules at start: the window mentions the firewall
+     only when a sender cannot get through.
+  Also possible, at a cost: a code-signing certificate, and reporting a
+  false positive to Microsoft (the binary goes to them).
+
 - **Auto mode on Windows is "live" for videos.** Windows players cannot know
   EchoSync's delay, so media mode (about 430 ms to the phone) would put the
   sound behind the picture. Music apps get media mode. The price: a film

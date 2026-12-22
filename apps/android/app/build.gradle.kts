@@ -1,3 +1,16 @@
+// The apps' version (SemVer), from the root Cargo.toml: the phone and the
+// desktop app share it.
+val appVersion: String = Regex("""(?m)^version = "([^"]+)"""")
+    .find(rootDir.resolve("../../Cargo.toml").readText())!!.groupValues[1]
+
+/// Grows with each version: 0.5.0 → 50099, 0.6.0-alpha.2 → 60002 (before 0.6.0).
+fun versionCodeOf(v: String): Int {
+    val (core, pre) = v.split("-", limit = 2).let { it[0] to it.getOrNull(1) }
+    val (major, minor, patch) = core.split(".").map { it.toInt() }
+    val n = pre?.substringAfterLast(".")?.toIntOrNull()?.coerceIn(0, 98) ?: 99
+    return ((major * 100 + minor) * 100 + patch) * 100 + n
+}
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -15,8 +28,8 @@ android {
         // AAudio and the Rust core's networking need API 26.
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = versionCodeOf(appVersion)
+        versionName = appVersion
         // `-PsideBySide`: a test build that installs next to the normal app, with
         // its own identity, pairings and receiver port.
         val sideBySide = providers.gradleProperty("sideBySide").isPresent

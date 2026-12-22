@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-audio"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-core",
  "libc",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-cli"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-audio",
  "echosync-core",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-proto",
  "opus",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-ffi"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-audio",
  "echosync-core",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-media"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "windows",
  "zbus",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-net"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "echosync-proto",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-proto"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "postcard",
  "serde",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-receiver"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-audio",
  "echosync-core",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "echosync-sender"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "echosync-audio",
  "echosync-core",

@@ -97,7 +97,7 @@ function say(el, text) {
 function render() {
   const s = state;
   applyTheme();
-  $("device").textContent = `${s.name} · ${s.fingerprint}`;
+  $("device").textContent = `${s.name} · ${s.fingerprint} · v${s.version}`;
   if (s.trustError) error(t("devices.unreadable", { why: s.trustError }));
   $("language").value = s.settings.language;
   $("theme").value = s.settings.theme;

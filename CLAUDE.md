@@ -22,6 +22,12 @@ too; add new ones the same way.
   -D warnings`, `cargo test --workspace`. Tests must pass on Linux and on
   Windows. For `apps/desktop` (its own workspace), the same three from
   that directory. For `apps/android`, `./gradlew lintDebug`.
+- **Versions follow SemVer**, one for both apps, in the root `Cargo.toml`
+  (`apps/desktop/Cargo.toml` repeats it; the Android build reads it). Before
+  1.0: the minor is the milestone (M5 → 0.5.0) and goes up too when the
+  devices stop understanding older ones (`CONTROL_VERSION`); the patch is
+  for fixes. Work not finished yet has a pre-release tag (`0.6.0-alpha.1`).
+  The apps show it after this device's id.
 - **Texts the user sees** exist in every language: `apps/desktop/ui/lang/`
   and `apps/android/app/src/main/res/values*`, with the same wording in both
   apps. Tests and lint fail when one is missing.
