@@ -1,65 +1,61 @@
-# Windows test/build VM as code
+# Windows dev VM as code
 
-The Windows VM (`ssh vm-test-windows`) builds EchoSync natively with MSVC and
-runs the Windows side of the tests. Its setup is declared here, so a new VM
-(for example when the evaluation image expires, 90 days after it was created)
-reaches the same state with two commands.
+All EchoSync development happens on one Windows 11 VM: native MSVC builds,
+the desktop app, the Android build and the phone over adb. Its setup is
+declared here, so a new VM (for example when the evaluation image expires,
+90 days after it was created) reaches the same state with one script.
 
 | File | What it does |
 |---|---|
-| `bootstrap.ps1` | Once, at the VM console: OpenSSH server, the dev machine's key, SSH firewall rule. |
 | `configuration.winget` | WinGet Configuration (DSC): Git, CMake, Rustup, Android platform tools (adb), Visual Studio 2022 Community with the MSVC x64 tools and the Windows 11 SDK. |
-| `setup.ps1` | Idempotent setup: applies the configuration, then Rust toolchain and the Tauri CLI, WebView2, sshd, administrator key ACL, firewall rules for the echosync binaries, no sleep on AC, `C:\dev` folders and the repository clone. `-Check` only reports drift. |
-| `../../tools/vm-windows.sh` | From the dev machine: `provision [--check]`, `sync`, `build`, `test`, `ssh`. |
+| `setup.ps1` | Idempotent setup: applies the configuration, then Rust toolchain and the Tauri CLI, WebView2, the repository clone, firewall rules for the echosync binaries, no sleep on AC. `-Check` only reports drift. |
 
 ## New VM
 
 1. Hyper-V Manager → Quick Create → *Windows 11 dev environment*. Start it and
    sign in at the console.
-2. Copy `bootstrap.ps1` to the VM (paste it into Notepad, for example). Then,
-   in PowerShell **as administrator**:
+2. Copy this folder to the VM. Then, in PowerShell **as administrator**:
    ```powershell
    Set-ExecutionPolicy -Scope Process Bypass
-   .\bootstrap.ps1 -PublicKey '<contents of ~/.ssh/id_ed25519.pub on the dev machine>'
+   .\setup.ps1 -Check   # what will change
+   .\setup.ps1          # change it (VS components take a while)
    ```
-   It prints the address to use.
-3. On the dev machine, point the `vm-test-windows` alias in `~/.ssh/config` at
-   that address (`User User`). Then:
-   ```sh
-   tools/vm-windows.sh provision --check   # what will change
-   tools/vm-windows.sh provision           # change it (VS components take a while)
-   tools/vm-windows.sh build               # sync the working tree, cargo build --release
-   ```
+3. The Android build needs a JDK and the SDK, which `setup.ps1` does not
+   install yet: see `apps/android/README.md`, "Building on Windows".
 
 The image already ships with most of this (Visual Studio, Git, winget,
 OpenSSH client). Each step checks first and does nothing when the VM already
-matches, so `provision` is also how to check an existing VM.
+matches, so `-Check` is also how to check an existing VM.
 
-## Things the scripts cannot do
+## Layout on the VM
 
-- **Audio needs a desktop session.** Over SSH, programs run in session 0 and
-  have no audio devices. Audio tests run in the signed-in console session
-  (Hyper-V's enhanced session redirects audio to the host), started there by
-  hand or with a scheduled task that runs as the signed-in user.
+- `%USERPROFILE%\echosync`: the clone everything is developed in (cloned by
+  `setup.ps1` when missing, on branch `m5-desktop`; never touched again by
+  the script).
+- `C:\dev\<name>`: git worktrees of that clone, one per branch worked on at
+  the same time (`git worktree add C:\dev\echosync-v2 v2-sync`). Re-run
+  `setup.ps1` after adding one, for its firewall rules.
+- `C:\dev\builds`: installers and apps kept by version, so that clearing a
+  build folder (`cargo clean`) loses nothing.
+- `C:\dev\android`: JDK, SDK and the APKs built for the phone.
+- `C:\dev\es-test*`: `ECHOSYNC_CONFIG_DIR` folders for test identities.
+
+## Other machines
+
+- **Linux:** an Ubuntu VM with a desktop session and PipeWire, on another
+  computer on the LAN, reached over SSH. Linux checks (fmt, clippy, tests)
+  and Linux audio tests run there: copy the working tree over SSH and run
+  cargo in it. Its address and SSH name are not recorded in the repository.
+- **Phone:** reached with adb over Wi‑Fi (Developer options → Wireless
+  debugging). Its port changes after a restart.
+
+## Things the script cannot do
+
+- **Audio needs a desktop session.** Programs started over SSH or as a
+  service run in session 0 and have no audio devices. Audio tests run in
+  the signed-in console session (Hyper-V's enhanced session redirects audio
+  to the host).
 - **Network category.** The VM's adapter is *Public*. The firewall rules allow
-  all profiles, so this doesn't matter. Hyper-V's own firewall in front of WSL
-  is configured on the host (see ARCHITECTURE.md, M5 firewall setup).
+  all profiles, so this doesn't matter.
 - **Licence.** `setup.ps1` prints the evaluation expiry date. After it, make a
   new VM; nothing on it needs to be kept (the source comes from this repo).
-
-## Checkouts on the VM
-
-- `C:\dev\echosync`: a normal clone of the GitHub repository (cloned by
-  `setup.ps1` when missing, on branch `m5-desktop`; never touched again by
-  the scripts). For working on the VM itself, e.g. with an agent running
-  in the desktop session.
-- `C:\dev\echosync-sync`: for building and testing from the Linux machine
-  without committing. `tools/vm-windows.sh sync` snapshots the working tree
-  (uncommitted and untracked files included) as a commit on top of `HEAD`,
-  without touching the index, `HEAD` or the stash. It sends a git bundle of
-  what the VM doesn't have yet and force-checks it out detached there, so
-  that folder is overwritten at each sync. The local ref `refs/vm/windows`
-  records the last snapshot sent.
-
-The firewall rules cover `echosync.exe` and `echosync-desktop.exe` under
-`target\release` and `target\debug` of both.

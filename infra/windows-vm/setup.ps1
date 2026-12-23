@@ -1,12 +1,11 @@
 <#
 .SYNOPSIS
-  Brings the Windows test/build VM to the state EchoSync's tests expect.
+  Brings the Windows dev VM to the state EchoSync's development expects.
 
 .DESCRIPTION
   Idempotent: every step checks first and only changes what differs, so it can
-  run on a fresh Hyper-V Quick Create VM (after bootstrap.ps1) or again on one
-  that already works. Run it elevated; over SSH it is, for an administrator
-  key login. tools/vm-windows.sh provision copies this folder over and runs it.
+  run on a fresh Hyper-V Quick Create VM or again on one that already works.
+  Run it at the VM's console, in PowerShell as administrator.
 
   -Check reports what would change and changes nothing.
 
@@ -14,21 +13,17 @@
     1. Packages and Visual Studio components (configuration.winget).
     2. Rust: stable MSVC toolchain, rustfmt/clippy, the Tauri CLI (M5).
     3. WebView2 runtime present (built into Windows 11; Tauri app, M5).
-    4. OpenSSH server running at boot, administrator key in place.
-    5. Firewall: inbound UDP for the echosync binaries wherever they are built.
-    6. Power: never sleep on AC (an asleep VM drops tests and SSH).
-    7. Work folders: C:\dev\echosync (a clone of the repository, for
-       development on the VM), C:\dev\echosync-sync (what
-       tools/vm-windows.sh sends, overwritten at each sync), C:\dev\infra.
+    4. Work folders: C:\dev, the clone of the repository ($Repo).
+    5. Firewall: inbound UDP for the echosync binaries of the checkout and
+       of its git worktrees.
+    6. Power: never sleep on AC (an asleep VM drops long tests).
 #>
 param(
     [switch]$Check,
-    # Public keys allowed to log in (administrator account). Empty: keep the
-    # existing file as is.
-    [string[]]$AuthorizedKeys = @(),
     [string]$WorkRoot = 'C:\dev',
-    # Cloned into $WorkRoot\echosync when missing (never updated afterwards:
-    # that checkout belongs to whoever develops on the VM).
+    # The checkout everything is developed in. Cloned when missing, never
+    # updated afterwards.
+    [string]$Repo = (Join-Path $HOME 'echosync'),
     [string]$RepoUrl = 'https://github.com/Lijwent/echosync.git',
     [string]$Branch = 'm5-desktop'
 )
@@ -96,63 +91,32 @@ Step 'WebView2 runtime' {
     winget install --id Microsoft.EdgeWebView2Runtime -e --accept-package-agreements --accept-source-agreements --disable-interactivity
 }
 
-# 4. OpenSSH server ---------------------------------------------------------
-Step 'OpenSSH server installed' {
-    (Get-WindowsCapability -Online -Name 'OpenSSH.Server*').State -eq 'Installed'
+# 4. Work folders -----------------------------------------------------------
+Step "folder $WorkRoot" { Test-Path $WorkRoot } { New-Item -ItemType Directory -Path $WorkRoot | Out-Null }
+Step "clone of $RepoUrl in $Repo" {
+    Test-Path (Join-Path $Repo '.git')
 } {
-    Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Add-WindowsCapability -Online | Out-Null
-}
-Step 'sshd starts at boot and is running' {
-    $s = Get-Service sshd -ErrorAction SilentlyContinue
-    $s -and $s.StartType -eq 'Automatic' -and $s.Status -eq 'Running'
-} {
-    Set-Service sshd -StartupType Automatic
-    Start-Service sshd
-}
-Step 'firewall allows SSH (TCP 22)' {
-    $r = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
-    $r -and $r.Enabled -eq 'True'
-} {
-    if (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue) {
-        Enable-NetFirewallRule -Name 'OpenSSH-Server-In-TCP'
-    } else {
-        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' `
-            -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow | Out-Null
-    }
-}
-$adminKeys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-if ($AuthorizedKeys.Count -gt 0) {
-    Step 'administrator SSH keys' {
-        if (-not (Test-Path $adminKeys)) { return $false }
-        $have = @(Get-Content $adminKeys | Where-Object { $_.Trim() })
-        @($AuthorizedKeys | Where-Object { $_ -notin $have }).Count -eq 0
-    } {
-        $have = @()
-        if (Test-Path $adminKeys) { $have = @(Get-Content $adminKeys | Where-Object { $_.Trim() }) }
-        $all = @($have) + @($AuthorizedKeys | Where-Object { $_ -notin $have })
-        Set-Content -Path $adminKeys -Value $all -Encoding ascii
-    }
-}
-Step 'administrator key file readable only by Administrators and SYSTEM' {
-    if (-not (Test-Path $adminKeys)) { return $true }
-    $acl = Get-Acl $adminKeys
-    $who = @($acl.Access | ForEach-Object { $_.IdentityReference.Value })
-    $acl.AreAccessRulesProtected -and
-        @($who | Where-Object { $_ -notin @('BUILTIN\Administrators', 'NT AUTHORITY\SYSTEM') }).Count -eq 0
-} {
-    icacls.exe $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+    git clone -q -b $Branch $RepoUrl $Repo
+    if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
 }
 
 # 5. Firewall for echosync --------------------------------------------------
 # Inbound UDP for the binary (QUIC on 47000 by default, mDNS on 5353, the
 # random port a sender's code listens on). Program rules: nothing else opens.
-# The CLI and the desktop app (M5: apps/desktop, binary echosync-desktop;
-# add its name here if it ends up different), in both checkouts.
-$programs = @((Join-Path $HOME 'echosync.exe'))                    # copied builds
-foreach ($checkout in @('echosync', 'echosync-sync')) {
+# The CLI and the desktop app, in the checkout and in each of its git
+# worktrees (one per branch worked on at the same time, e.g.
+# C:\dev\echosync-v2). Run this again after adding a worktree.
+$checkouts = @($Repo)
+if (Test-Path (Join-Path $Repo '.git')) {
+    $checkouts = @(git -C $Repo worktree list --porcelain |
+        Where-Object { $_ -like 'worktree *' } |
+        ForEach-Object { $_.Substring(9).Replace('/', '\') })
+}
+$programs = @()
+foreach ($checkout in $checkouts) {
     foreach ($buildProfile in @('release', 'debug')) {
         foreach ($exe in @('echosync.exe', 'echosync-desktop.exe')) {
-            $programs += Join-Path $WorkRoot "$checkout\target\$buildProfile\$exe"
+            $programs += Join-Path $checkout "target\$buildProfile\$exe"
         }
     }
 }
@@ -179,24 +143,6 @@ Step 'never sleep on AC' {
     [Convert]::ToInt32($q.Matches[0].Groups[1].Value, 16) -eq 0
 } {
     powercfg /change standby-timeout-ac 0
-}
-
-# 7. Work folders -----------------------------------------------------------
-foreach ($d in @($WorkRoot, (Join-Path $WorkRoot 'infra'))) {
-    Step "folder $d" { Test-Path $d } { New-Item -ItemType Directory -Path $d | Out-Null }
-}
-$sync = Join-Path $WorkRoot 'echosync-sync'
-Step "git repository $sync (receives bundles from tools/vm-windows.sh)" {
-    Test-Path (Join-Path $sync '.git')
-} {
-    git init -q $sync
-}
-$clone = Join-Path $WorkRoot 'echosync'
-Step "clone of $RepoUrl in $clone" {
-    Test-Path (Join-Path $clone '.git')
-} {
-    git clone -q -b $Branch $RepoUrl $clone
-    if ($LASTEXITCODE -ne 0) { throw "git clone failed ($LASTEXITCODE)" }
 }
 
 # Information only ----------------------------------------------------------

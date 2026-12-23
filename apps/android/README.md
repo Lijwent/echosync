@@ -87,7 +87,12 @@ On the test phone, logcat shows nothing from apps, not even `log -t`. Read the
 screen with `adb shell uiautomator dump` instead, or the receiver reports that
 the sender prints.
 
-## Development setup (WSL2, Linux)
+## Development setup
+
+Since 2026-12-23 the app is built on the Windows dev VM (see "Building on
+Windows" below and `infra/windows-vm/README.md`). The Linux setup below is
+how it was built before, on WSL2; the results recorded further down were
+measured there.
 
 Installed in user space, no Android Studio needed:
 
@@ -120,7 +125,8 @@ cargo ndk -t arm64-v8a -t x86_64 -P 26 build --release -p echosync-cli
 Checked on the Windows VM (2026-12-18): JDK 21, the same SDK packages plus
 `cmake;4.1.2`, whose `bin` has the `ninja` that libopus needs. `sdkmanager.bat`
 splits package names at `;`: list them in a file and pass `--package_file`.
-The first build takes 6.5 min. From Git Bash:
+The first build takes 6.5 min. On the VM they are in `C:\dev\android`
+(`jdk`, `sdk`). From Git Bash:
 
 ```bash
 export JAVA_HOME=... ANDROID_HOME=... CMAKE_GENERATOR=Ninja

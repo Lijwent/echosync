@@ -641,7 +641,9 @@ a WinGet Configuration file for the toolchain, an idempotent `setup.ps1`
 on a fresh VM. `tools/vm-windows.sh` provisions it (`provision --check`
 reports drift), sends the working tree as a git bundle and builds or tests
 there. A new evaluation VM (they expire after 90 days) is two commands
-away. In order:
+away. (Since 2026-12-23 all development happens on that VM, so the SSH
+part, `bootstrap.ps1` and `tools/vm-windows.sh` are gone; see
+`infra/windows-vm/README.md`.) In order:
 
 1. **`echosync-sender` crate:** the send loop (capture → encode → rate
    adaptation → session, reconnection, pairing by code) moves out of the CLI

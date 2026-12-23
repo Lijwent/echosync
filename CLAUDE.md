@@ -52,40 +52,40 @@ too; add new ones the same way.
 | `apps/android` | Android receiver app (Kotlin, Compose); see its README |
 | `apps/desktop` | M5: Tauri 2 tray app (`echosync-desktop`), its own Cargo workspace; see its README |
 | `infra/windows-vm` | The Windows VM's setup as code (WinGet configuration + `setup.ps1`) |
-| `tools/` | `soak.sh` + `soak_report.py` (long runs to a phone), `lipsync.py` (picture against sound, Linux), `vm-windows.sh` |
+| `tools/` | `soak.sh` + `soak_report.py` (long runs to a phone), `lipsync.py` (picture against sound, Linux) |
 
 ## Development machines
 
-- **Linux (WSL2, Ubuntu 26.04):** the main checkout. `cargo` works as is.
-  Android builds (`apps/android`, `./gradlew assembleDebug`) and the phone
-  (adb over Wi‑Fi) are driven from here. A PipeWire user session runs with
-  no audible output; never kill it.
-- **Windows 11 VM** (Hyper-V, evaluation image): native MSVC builds and
-  the Windows side of tests. Set up by `infra/windows-vm` (see its README).
-  - `C:\dev\echosync`: a normal clone of the repository, for working on
-    the VM (M5's desktop app).
-  - `C:\dev\echosync-sync`: driven from Linux by `tools/vm-windows.sh`.
-    It is overwritten at each sync, so never work there.
-  - Programs started over SSH run in session 0 and see **no audio
-    devices**. Audio capture and playback only work in the signed-in
-    desktop session (Hyper-V's enhanced session redirects audio to the
-    host).
+- **Windows 11 VM** (Hyper-V, evaluation image): where all development
+  happens. Native MSVC builds, the desktop app, the Android build and the
+  phone (adb). Set up by `infra/windows-vm` (see its README).
+  - `%USERPROFILE%\echosync`: the clone everything is developed in.
+    Branches worked on at the same time get a git worktree in `C:\dev`
+    (`C:\dev\echosync-v2` for `v2-sync`).
+  - `C:\dev\builds`: installers and apps kept by version. Copy new ones
+    there; build folders get cleared (`cargo clean`) when they grow.
+  - `C:\dev\android`: JDK, SDK and the APKs for the phone.
+  - Programs started over SSH or as a service run in session 0 and see
+    **no audio devices**. Audio capture and playback only work in the
+    signed-in desktop session.
   - Firewall: inbound UDP is allowed per program, for `echosync.exe` and
-    `echosync-desktop.exe` under both checkouts' `target\{release,debug}`.
-    A binary elsewhere, or with another name, needs a rule: add it to
-    `setup.ps1` and re-run it (elevated).
+    `echosync-desktop.exe` under `target\{release,debug}` of the clone and
+    of each worktree. A new worktree, a binary elsewhere or with another
+    name needs a rule: re-run `setup.ps1` (elevated), or add it there.
   - Use `ECHOSYNC_CONFIG_DIR` (e.g. `C:\dev\es-test`) for test identities,
     so the user's own paired devices in the default config dir are left
     alone.
-- **Test phone:** Android 12 (moto e22) on the LAN. The app is
+- **Ubuntu VM** with a desktop session and PipeWire, on another computer
+  on the LAN, reached over SSH: the Linux checks (fmt, clippy, tests; copy
+  the working tree there) and Linux audio tests (the M5 lip-sync test).
+- **Test phone:** Android 12 (moto e22) on the LAN, driven with adb over
+  Wi‑Fi (wireless debugging; its port changes after a restart). The app is
   `dev.echosync.android`. Pairing is by QR code: the phone scans the
   sender's code (`echosync send --qr`). Real use is with the screen off;
   its Wi‑Fi then dozes (see ARCHITECTURE.md, "A phone with its screen off").
-- Other machines exist for network tests: Linux VMs on the same Hyper-V
-  host, and an Ubuntu VM with a desktop session and PipeWire on another
-  machine on the LAN (for the M5 lip-sync test). Their SSH names, addresses
-  and port forwards are not recorded here: if they are not already known
-  in the session, ask the user for them.
+- SSH names, addresses, ports and port forwards of these machines are not
+  recorded here: if they are not already known in the session, ask the
+  user for them.
 
 ## Where things stand (2026-12-19)
 
